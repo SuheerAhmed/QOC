@@ -1,0 +1,51 @@
+# Virtualenv
+.venv/
+venv/
+env/
+
+# Env (keep .env.example)
+.env
+.env.local
+
+# Pipeline I/O
+input/**
+!input/.gitkeep
+output/**
+!output/.gitkeep
+cleaned/
+stt_output/
+stt_moss/
+llm_output/
+uploads/
+runs/
+frontend/node_modules/
+frontend/dist/
+
+# Local HF / MOSS weights (keep folder READMEs)
+models/**
+!models/README.md
+!models/**/
+!models/**/README.md
+
+# MOSS vendored upstream: keep source, ignore its local venv / caches
+third_party/MOSS-Transcribe-Diarize/.venv/
+third_party/MOSS-Transcribe-Diarize/**/__pycache__/
+
+# Optional local caches if you set HF_HOME / TORCH_HOME under the repo
+.cache/
+
+# Python / tooling
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.log
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+~$*

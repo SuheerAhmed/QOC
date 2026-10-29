@@ -1,0 +1,8 @@
+# One Urdu word/phrase per line. Each gets a count column in summary.xlsx.
+# Lines starting with # are ignored. Examples:
+شکایت
+مسئلہ
+شکریہ
+شناختی
+قسط
+BISP
