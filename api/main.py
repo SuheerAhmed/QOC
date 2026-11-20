@@ -1,23 +1,32 @@
-"""FastAPI: upload audio → STT → LLM correct → English bullet analysis.
+"""FastAPI: QACE secondary re-evaluation (BRD).
+
+  Upload selected QACC sample → STT → LLM correct → AI parameter scoring
+  → compare vs QACC → proposed revised score → optional QACE review.
 
   uvicorn api.main:app --reload --port 8000
 """
 from __future__ import annotations
 
+import csv
+import hashlib
+import io
 import json
 import os
 import re
+import statistics
 import threading
 import traceback
 import uuid
+from collections import Counter, deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, Field
 
 ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
@@ -26,56 +35,93 @@ UPLOAD_DIR = ROOT / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 RUNS_DIR = ROOT / "runs"
 RUNS_DIR.mkdir(parents=True, exist_ok=True)
+BATCHES_DIR = ROOT / "batches"
+BATCHES_DIR.mkdir(parents=True, exist_ok=True)
+STT_CACHE_DIR = ROOT / "stt_cache"
+STT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+LLM_CACHE_DIR = ROOT / "llm_cache"
+LLM_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".amr", ".wma", ".webm"}
 
 STT_OPTIONS = [
-    {
-        "id": "whisper",
-        "label": "Whisper large-v3",
-        "detail": "Stereo L=Agent / R=Customer (default)",
-    },
-    {
-        "id": "moss",
-        "label": "MOSS diarize",
-        "detail": "Full-mix diarization (needs local MOSS weights)",
-    },
-    {
-        "id": "wav2vec2",
-        "label": "Wav2Vec2 Urdu",
-        "detail": "Urdu CTC model",
-    },
-    {
-        "id": "gemma",
-        "label": "Gemma 4 E2B-IT",
-        "detail": "Local multimodal ASR (needs local weights)",
-    },
+    {"id": "whisper", "label": "Whisper large-v3", "detail": "Stereo L=Agent / R=Customer (default)"},
+    {"id": "moss", "label": "MOSS diarize", "detail": "Full-mix diarization (needs local MOSS weights)"},
+    {"id": "wav2vec2", "label": "Wav2Vec2 Urdu", "detail": "Urdu CTC model"},
+    {"id": "gemma", "label": "Gemma 4 E2B-IT", "detail": "Local multimodal ASR (needs local weights)"},
 ]
 
 LLM_OPTIONS = [
     {
+        "id": "groq/qwen3.8-27b",
+        "label": "Qwen3.8 27B (Groq free)",
+        "backend": "openai",
+        "api_base": "https://api.groq.com/openai/v1",
+        "api_model": "qwen/qwen3.8-27b",
+    },
+    {"id": "qwen3.8:27b-iq4xs", "label": "Qwen3.8 27B IQ4_XS local (Ollama)", "backend": "ollama"},
+    {"id": "qwen3:30b-a3b-instruct-2507-q4_K_M", "label": "Qwen3 30B local (Ollama)", "backend": "ollama"},
+    {
+        "id": "gpt-4o-mini",
+        "label": "GPT-4o mini (OpenAI)",
+        "backend": "openai",
+        "api_base": "https://api.openai.com/v1",
+    },
+    {
+        "id": "gpt-4o",
+        "label": "GPT-4o (OpenAI)",
+        "backend": "openai",
+        "api_base": "https://api.openai.com/v1",
+    },
+    {
+        "id": "qwen/qwen3.8-27b",
+        "label": "Qwen3.8 27B (OpenRouter)",
+        "backend": "openrouter",
+        "api_base": "https://openrouter.ai/api/v1",
+    },
+    {
+        "id": "qwen/qwen3.6-27b",
+        "label": "Qwen3.6 27B (OpenRouter)",
+        "backend": "openrouter",
+        "api_base": "https://openrouter.ai/api/v1",
+    },
+    {
+        "id": "qwen/qwen3.5-27b",
+        "label": "Qwen3.5 27B (OpenRouter)",
+        "backend": "openrouter",
+        "api_base": "https://openrouter.ai/api/v1",
+    },
+    {
         "id": "qwen/qwen3-30b-a3b-instruct-2507",
         "label": "Qwen3 30B (OpenRouter)",
         "backend": "openrouter",
+        "api_base": "https://openrouter.ai/api/v1",
     },
     {
         "id": "qwen/qwen-2.5-72b-instruct",
         "label": "Qwen2.5 72B (OpenRouter)",
         "backend": "openrouter",
-    },
-    {
-        "id": "qwen3:30b-a3b-instruct-2507-q4_K_M",
-        "label": "Qwen3 30B local (Ollama)",
-        "backend": "ollama",
+        "api_base": "https://openrouter.ai/api/v1",
     },
 ]
 
 _jobs: dict[str, dict[str, Any]] = {}
 _jobs_lock = threading.Lock()
+_batches: dict[str, dict[str, Any]] = {}
+_batches_lock = threading.Lock()
 _asr_cache: dict[str, Any] = {}
 _asr_lock = threading.Lock()
 
-app = FastAPI(title="QOC Call Analysis", version="0.1.0")
+# Single global evaluation queue (single + batch share this; one active job).
+_eval_queue: deque[str] = deque()
+_eval_queue_lock = threading.Lock()
+_eval_wake = threading.Event()
+_eval_active_job_id: str | None = None
+_eval_cancel_requested: set[str] = set()
+_eval_purged: set[str] = set()
+_eval_worker_started = False
+
+app = FastAPI(title="QACE Call Re-Evaluation", version="0.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -90,6 +136,13 @@ app.add_middleware(
 )
 
 
+class ReviewBody(BaseModel):
+    decision: str = Field(..., description="confirm|reject|correct")
+    reviewer: str | None = None
+    reason: str | None = None
+    corrected_score: float | None = None
+
+
 def _safe_stem(name: str) -> str:
     stem = Path(name).stem
     stem = re.sub(r"[^\w\-]+", "_", stem, flags=re.UNICODE).strip("_")
@@ -100,16 +153,17 @@ def _run_path(job_id: str) -> Path:
     return RUNS_DIR / f"{job_id}.json"
 
 
+def _is_job_run_file(path: Path) -> bool:
+    """Ignore non-job JSON dropped into runs/ (e.g. customers.json)."""
+    return bool(re.fullmatch(r"[0-9a-f]{8,20}", path.stem, flags=re.IGNORECASE))
+
+
 def _persist_job(job: dict[str, Any]) -> None:
     path = _run_path(str(job["id"]))
     path.write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _load_job(job_id: str) -> dict[str, Any] | None:
-    with _jobs_lock:
-        job = _jobs.get(job_id)
-        if job:
-            return dict(job)
+def _read_job_disk(job_id: str) -> dict[str, Any] | None:
     path = _run_path(job_id)
     if not path.is_file():
         return None
@@ -120,48 +174,59 @@ def _load_job(job_id: str) -> dict[str, Any] | None:
     if not isinstance(data, dict):
         return None
     data.setdefault("id", job_id)
+    return data
+
+
+def _load_job(job_id: str) -> dict[str, Any] | None:
     with _jobs_lock:
+        job = _jobs.get(job_id)
+        if job and (job.get("pipeline") or job.get("status") not in {"queued", "running"}):
+            return dict(job)
+        # Memory miss, or queued/running stub without pipeline — prefer disk.
+    data = _read_job_disk(job_id)
+    if data is None:
+        with _jobs_lock:
+            job = _jobs.get(job_id)
+            return dict(job) if job else None
+    with _jobs_lock:
+        mem = _jobs.get(job_id)
+        if mem:
+            # Disk is source of truth for durable fields; keep newer in-memory progress.
+            merged = dict(data)
+            merged.update(mem)
+            # Never let a memory stub erase a durable pipeline from disk.
+            if not merged.get("pipeline") and data.get("pipeline"):
+                merged["pipeline"] = data["pipeline"]
+            for key in ("source_name", "file", "call_id", "officer_id", "call_category", "batch_id"):
+                if not merged.get(key) and data.get(key) is not None:
+                    merged[key] = data[key]
+            _jobs[job_id] = merged
+            return dict(merged)
         _jobs[job_id] = data
-    return dict(data)
-
-
-def _list_runs() -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
-    for path in RUNS_DIR.glob("*.json"):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(data, dict) or data.get("status") != "done":
-            continue
-        result = data.get("result") or {}
-        source_name = (
-            data.get("source_name")
-            or result.get("source_name")
-            or result.get("file")
-            or data.get("file")
-            or path.stem
-        )
-        items.append(
-            {
-                "id": data.get("id") or path.stem,
-                "source_name": source_name,
-                "file": result.get("file") or data.get("file"),
-                "stt_engine": result.get("stt_engine") or data.get("stt_engine"),
-                "llm_model": result.get("llm_model") or data.get("llm_model"),
-                "turn_count": result.get("turn_count"),
-                "created_at": data.get("created_at"),
-                "updated_at": data.get("updated_at"),
-                "bullet_count": len(result.get("bullets") or []),
-            }
-        )
-    items.sort(key=lambda r: r.get("updated_at") or r.get("created_at") or "", reverse=True)
-    return items
+        return dict(data)
 
 
 def _set_job(job_id: str, **fields: Any) -> None:
+    """Update job fields and persist. Always merge with disk so stubs can't wipe history."""
+    with _eval_queue_lock:
+        if job_id in _eval_purged:
+            return
+    disk = _read_job_disk(job_id)
     with _jobs_lock:
-        job = _jobs.setdefault(job_id, {"id": job_id})
+        job = _jobs.get(job_id)
+        if job is None:
+            job = dict(disk) if disk else {"id": job_id}
+            job.setdefault("id", job_id)
+            _jobs[job_id] = job
+        elif disk:
+            # Fill any durable fields missing from the in-memory stub.
+            for key, val in disk.items():
+                if key in {"updated_at"}:
+                    continue
+                if job.get(key) in (None, "", {}, []) and val not in (None, "", {}, []):
+                    job[key] = val
+            if not job.get("pipeline") and disk.get("pipeline"):
+                job["pipeline"] = disk["pipeline"]
         job.update(fields)
         job["updated_at"] = datetime.now(timezone.utc).isoformat()
         snapshot = dict(job)
@@ -169,6 +234,491 @@ def _set_job(job_id: str, **fields: Any) -> None:
         _persist_job(snapshot)
     except OSError:
         pass
+
+
+def _list_runs(*, statuses: set[str] | None = None) -> list[dict[str, Any]]:
+    """Session summaries. Default statuses={done} for MIS; UI may pass terminal set."""
+    want = statuses or {"done"}
+    items: list[dict[str, Any]] = []
+    for path in RUNS_DIR.glob("*.json"):
+        if not _is_job_run_file(path):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        status = str(data.get("status") or "")
+        if status not in want:
+            continue
+        result = data.get("result") or {}
+        reeval = result.get("reevaluation") or {}
+        source_name = (
+            data.get("source_name")
+            or result.get("source_name")
+            or result.get("file")
+            or data.get("file")
+            or path.stem
+        )
+        classification_label = reeval.get("classification_label")
+        if not classification_label:
+            if status == "error":
+                classification_label = data.get("message") or "Failed"
+            elif status == "cancelled":
+                classification_label = "Cancelled"
+        items.append(
+            {
+                "id": data.get("id") or path.stem,
+                "status": status,
+                "source_name": source_name,
+                "file": result.get("file") or data.get("file"),
+                "call_id": reeval.get("call_id") or data.get("call_id"),
+                "officer_id": reeval.get("officer_id") or data.get("officer_id"),
+                "call_category": reeval.get("call_category") or data.get("call_category"),
+                "stt_engine": result.get("stt_engine") or data.get("stt_engine"),
+                "llm_model": result.get("llm_model") or data.get("llm_model"),
+                "turn_count": result.get("turn_count"),
+                "created_at": data.get("created_at"),
+                "updated_at": data.get("updated_at"),
+                "classification": reeval.get("classification") or status,
+                "classification_label": classification_label,
+                "qacc_overall": (reeval.get("qacc") or {}).get("overall")
+                if reeval
+                else data.get("qacc_overall"),
+                "ai_overall": (reeval.get("ai") or {}).get("overall"),
+                "proposed_revised_score": reeval.get("proposed_revised_score"),
+                "confirmed_score": reeval.get("confirmed_score"),
+                "review_status": reeval.get("review_status"),
+                "provisional": reeval.get("provisional"),
+                "discrepancy_count": len(reeval.get("discrepancies") or []),
+                "batch_id": data.get("batch_id"),
+                "batch_index": data.get("batch_index"),
+                "batch_total": data.get("batch_total"),
+                "batch_label": (
+                    f"Batch · {data.get('batch_index')}/{data.get('batch_total')}"
+                    if data.get("batch_id") and data.get("batch_index") and data.get("batch_total")
+                    else (f"Batch · {str(data.get('batch_id'))[:6]}" if data.get("batch_id") else None)
+                ),
+            }
+        )
+    items.sort(key=lambda r: r.get("updated_at") or r.get("created_at") or "", reverse=True)
+    return items
+
+
+def _job_cancelled(job_id: str) -> bool:
+    with _eval_queue_lock:
+        return job_id in _eval_cancel_requested or job_id in _eval_purged
+
+
+def _request_cancel(job_id: str) -> None:
+    with _eval_queue_lock:
+        _eval_cancel_requested.add(job_id)
+        try:
+            while job_id in _eval_queue:
+                _eval_queue.remove(job_id)
+        except ValueError:
+            pass
+    _eval_wake.set()
+
+
+def _dequeue_job(job_id: str) -> bool:
+    with _eval_queue_lock:
+        try:
+            _eval_queue.remove(job_id)
+            return True
+        except ValueError:
+            return False
+
+
+def _queue_position(job_id: str) -> int | None:
+    """1-based position among waiting+active; None if not in queue."""
+    with _eval_queue_lock:
+        active = _eval_active_job_id
+        waiting = list(_eval_queue)
+    if active == job_id:
+        return 1
+    try:
+        return waiting.index(job_id) + (2 if active else 1)
+    except ValueError:
+        return None
+
+
+def _enqueue_job(job_id: str) -> int:
+    """Append job to the global FIFO queue; return 1-based queue position."""
+    with _eval_queue_lock:
+        _eval_purged.discard(job_id)
+        _eval_cancel_requested.discard(job_id)
+        if job_id not in _eval_queue and job_id != _eval_active_job_id:
+            _eval_queue.append(job_id)
+        active = _eval_active_job_id
+        waiting = list(_eval_queue)
+    _ensure_eval_worker()
+    _eval_wake.set()
+    if active == job_id:
+        return 1
+    try:
+        return waiting.index(job_id) + (2 if active else 1)
+    except ValueError:
+        return len(waiting) + (1 if active else 0)
+
+
+def _sync_batch_progress(batch_id: str | None) -> None:
+    if not batch_id:
+        return
+    batch = _load_batch(batch_id)
+    if not batch:
+        return
+    job_ids = [str(j) for j in (batch.get("job_ids") or [])]
+    if not job_ids:
+        return
+    done = 0
+    failed = 0
+    cancelled = 0
+    running = 0
+    queued = 0
+    current_job_id = None
+    current_file = None
+    for jid in job_ids:
+        job = _load_job(jid)
+        # Purged / deleted jobs no longer exist — treat as cancelled so the
+        # batch can reach a terminal status instead of staying "queued" forever.
+        if not job:
+            cancelled += 1
+            continue
+        st = str(job.get("status") or "queued")
+        if st == "done":
+            done += 1
+        elif st == "error":
+            failed += 1
+        elif st == "cancelled":
+            cancelled += 1
+        elif st == "running":
+            running += 1
+            current_job_id = jid
+            current_file = job.get("source_name")
+        else:
+            queued += 1
+            if current_job_id is None and queued == 1 and running == 0:
+                current_job_id = jid
+                current_file = job.get("source_name")
+    total = len(job_ids)
+    finished = done + failed + cancelled
+    if finished >= total:
+        if failed == 0 and cancelled == 0:
+            status = "done"
+        elif done == 0 and failed > 0:
+            status = "error"
+        else:
+            status = "done_with_errors"
+        message = f"Completed {finished}/{total}"
+        if failed:
+            message += f" ({failed} failed)"
+        if cancelled:
+            message += f" ({cancelled} cancelled)"
+        _set_batch(
+            batch_id,
+            status=status,
+            stage="done",
+            progress=1.0,
+            current_job_id=None,
+            current_file=None,
+            completed=finished,
+            failed=failed,
+            message=message,
+        )
+    else:
+        _set_batch(
+            batch_id,
+            status="running" if running or finished else "queued",
+            stage="running" if running else "queued",
+            progress=round(finished / total, 3) if total else 1.0,
+            current_job_id=current_job_id,
+            current_file=current_file,
+            completed=finished,
+            failed=failed,
+            message=(
+                f"Processing {finished + 1}/{total}: {current_file}"
+                if current_file
+                else f"Queued {total} calls"
+            ),
+        )
+
+
+def _session_summary_from_job(data: dict[str, Any]) -> dict[str, Any]:
+    result = data.get("result") or {}
+    reeval = result.get("reevaluation") or {}
+    status = str(data.get("status") or "queued")
+    source_name = (
+        data.get("source_name")
+        or result.get("source_name")
+        or result.get("file")
+        or data.get("file")
+        or data.get("id")
+    )
+    classification_label = reeval.get("classification_label")
+    if not classification_label:
+        if status == "running":
+            classification_label = data.get("message") or "Running"
+        elif status == "queued":
+            classification_label = data.get("message") or "Queued"
+        elif status == "error":
+            classification_label = data.get("message") or "Failed"
+        elif status == "cancelled":
+            classification_label = "Cancelled"
+    batch_id = data.get("batch_id")
+    batch_index = data.get("batch_index")
+    batch_total = data.get("batch_total")
+    batch_label = None
+    if batch_id and batch_index and batch_total:
+        batch_label = f"Batch · {batch_index}/{batch_total}"
+    elif batch_id:
+        batch_label = f"Batch · {str(batch_id)[:6]}"
+    return {
+        "id": data.get("id"),
+        "status": status,
+        "stage": data.get("stage"),
+        "progress": data.get("progress"),
+        "message": data.get("message"),
+        "source_name": source_name,
+        "file": result.get("file") or data.get("file"),
+        "call_id": reeval.get("call_id") or data.get("call_id"),
+        "officer_id": reeval.get("officer_id") or data.get("officer_id"),
+        "call_category": reeval.get("call_category") or data.get("call_category"),
+        "stt_engine": result.get("stt_engine") or data.get("stt_engine"),
+        "llm_model": result.get("llm_model") or data.get("llm_model"),
+        "created_at": data.get("created_at"),
+        "updated_at": data.get("updated_at"),
+        "classification": reeval.get("classification") or status,
+        "classification_label": classification_label,
+        "qacc_overall": (reeval.get("qacc") or {}).get("overall")
+        if reeval
+        else data.get("qacc_overall"),
+        "ai_overall": (reeval.get("ai") or {}).get("overall"),
+        "proposed_revised_score": reeval.get("proposed_revised_score"),
+        "confirmed_score": reeval.get("confirmed_score"),
+        "review_status": reeval.get("review_status"),
+        "provisional": reeval.get("provisional"),
+        "discrepancy_count": len(reeval.get("discrepancies") or []),
+        "batch_id": batch_id,
+        "batch_index": batch_index,
+        "batch_total": batch_total,
+        "batch_label": batch_label,
+        "queue_position": _queue_position(str(data.get("id") or "")),
+    }
+
+
+def _list_queue_sessions() -> list[dict[str, Any]]:
+    """Active + waiting jobs in queue order."""
+    with _eval_queue_lock:
+        active = _eval_active_job_id
+        waiting = list(_eval_queue)
+    ordered: list[str] = []
+    if active:
+        ordered.append(active)
+    for jid in waiting:
+        if jid not in ordered:
+            ordered.append(jid)
+
+    # Also surface orphaned queued/running files not yet in memory queue
+    on_disk: list[str] = []
+    for path in RUNS_DIR.glob("*.json"):
+        if not _is_job_run_file(path):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        st = str(data.get("status") or "")
+        if st in {"queued", "running"} and path.stem not in ordered:
+            on_disk.append(path.stem)
+
+    items: list[dict[str, Any]] = []
+    for jid in ordered + on_disk:
+        job = _load_job(jid)
+        if not job:
+            continue
+        st = str(job.get("status") or "")
+        if st not in {"queued", "running"}:
+            continue
+        items.append(_session_summary_from_job(job))
+    return items
+
+
+def _fail_unrunnable_queue_job(job_id: str, job: dict[str, Any], *, reason: str) -> None:
+    """Move a stuck queued/running job to error so it leaves the Queue tab."""
+    batch_id = job.get("batch_id")
+    _dequeue_job(job_id)
+    _set_job(
+        job_id,
+        status="error",
+        stage="error",
+        progress=1.0,
+        message=reason,
+    )
+    _sync_batch_progress(str(batch_id) if batch_id else None)
+
+
+def _sweep_orphaned_queue_jobs() -> int:
+    """Fail queued/running jobs that can never run (no pipeline payload)."""
+    fixed = 0
+    for path in RUNS_DIR.glob("*.json"):
+        if not _is_job_run_file(path):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        jid = str(data.get("id") or path.stem)
+        st = str(data.get("status") or "")
+        if st not in {"queued", "running"}:
+            continue
+        pipeline = data.get("pipeline")
+        if isinstance(pipeline, dict) and pipeline.get("audio_path"):
+            continue
+        _fail_unrunnable_queue_job(
+            jid,
+            data,
+            reason="Missing pipeline payload — removed from queue",
+        )
+        fixed += 1
+    return fixed
+
+
+def _recover_eval_queue() -> None:
+    """Re-queue interrupted jobs after process restart; fail unrunnable orphans."""
+    _sweep_orphaned_queue_jobs()
+    recovered: list[str] = []
+    for path in RUNS_DIR.glob("*.json"):
+        if not _is_job_run_file(path):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        jid = str(data.get("id") or path.stem)
+        st = str(data.get("status") or "")
+        pipeline = data.get("pipeline")
+        if st == "running":
+            # Worker died mid-flight — reset so it can run again.
+            _set_job(
+                jid,
+                status="queued",
+                stage="queued",
+                progress=0.0,
+                message="Re-queued after interruption",
+            )
+            st = "queued"
+        if st == "queued" and isinstance(pipeline, dict) and pipeline.get("audio_path"):
+            recovered.append(jid)
+    for jid in recovered:
+        _enqueue_job(jid)
+
+
+def _ensure_eval_worker() -> None:
+    global _eval_worker_started
+    with _eval_queue_lock:
+        if _eval_worker_started:
+            return
+        _eval_worker_started = True
+    thread = threading.Thread(target=_eval_worker_loop, name="qace-eval-worker", daemon=True)
+    thread.start()
+
+
+def _eval_worker_loop() -> None:
+    global _eval_active_job_id
+    while True:
+        job_id: str | None = None
+        with _eval_queue_lock:
+            while _eval_queue:
+                candidate = _eval_queue.popleft()
+                if candidate in _eval_cancel_requested or candidate in _eval_purged:
+                    continue
+                job_id = candidate
+                _eval_active_job_id = candidate
+                break
+        if not job_id:
+            _eval_wake.wait(timeout=1.0)
+            _eval_wake.clear()
+            continue
+
+        job = _load_job(job_id) or {}
+        pipeline = job.get("pipeline") if isinstance(job.get("pipeline"), dict) else None
+        batch_id = job.get("batch_id")
+
+        if _job_cancelled(job_id):
+            with _eval_queue_lock:
+                _eval_active_job_id = None
+            _sync_batch_progress(str(batch_id) if batch_id else None)
+            continue
+
+        if not pipeline or not pipeline.get("audio_path"):
+            # One disk reload in case memory only had a stub (avoids false failures).
+            refreshed = _read_job_disk(job_id) or {}
+            pipeline = refreshed.get("pipeline") if isinstance(refreshed.get("pipeline"), dict) else None
+            if pipeline and pipeline.get("audio_path"):
+                job = refreshed
+                batch_id = job.get("batch_id") or batch_id
+            else:
+                _set_job(
+                    job_id,
+                    status="error",
+                    stage="error",
+                    progress=1.0,
+                    message="Missing pipeline payload — cannot run queued job",
+                )
+                with _eval_queue_lock:
+                    _eval_active_job_id = None
+                _sync_batch_progress(str(batch_id) if batch_id else None)
+                continue
+
+        try:
+            _sync_batch_progress(str(batch_id) if batch_id else None)
+            _run_pipeline(
+                job_id=job_id,
+                audio_path=Path(str(pipeline["audio_path"])),
+                stt_engine=str(pipeline.get("stt_engine") or "whisper"),
+                llm_model=str(pipeline.get("llm_model") or ""),
+                call_id=str(pipeline.get("call_id") or job.get("call_id") or ""),
+                officer_id=str(pipeline.get("officer_id") or job.get("officer_id") or ""),
+                call_category=str(pipeline.get("call_category") or job.get("call_category") or "inbound"),
+                qacc_overall=pipeline.get("qacc_overall"),
+                qacc_scores=pipeline.get("qacc_scores") or {},
+                force_stt=bool(pipeline.get("force_stt")),
+            )
+        except Exception:
+            if not _job_cancelled(job_id):
+                _set_job(
+                    job_id,
+                    status="error",
+                    stage="error",
+                    progress=1.0,
+                    message="Queue worker failed",
+                    error=traceback.format_exc()[-2000:],
+                )
+        finally:
+            with _eval_queue_lock:
+                if _eval_active_job_id == job_id:
+                    _eval_active_job_id = None
+            if _job_cancelled(job_id) and job_id not in _eval_purged:
+                # Soft-cancelled without purge yet
+                cur = _load_job(job_id)
+                if cur and cur.get("status") not in {"done", "error", "cancelled"}:
+                    _set_job(
+                        job_id,
+                        status="cancelled",
+                        stage="cancelled",
+                        progress=1.0,
+                        message="Cancelled",
+                    )
+            _sync_batch_progress(str(batch_id) if batch_id else None)
+            _eval_wake.set()
 
 
 def _get_asr(engine: str, model: str | None = None):
@@ -200,83 +750,706 @@ def _get_asr(engine: str, model: str | None = None):
     return asr
 
 
-def _run_pipeline(job_id: str, audio_path: Path, stt_engine: str, llm_model: str) -> None:
+def _release_asr() -> None:
+    """Free STT model GPU memory so the local LLM has the card to itself."""
+    if not _env_flag("RELEASE_ASR_AFTER_STT", True):
+        return
+    with _asr_lock:
+        if not _asr_cache:
+            return
+        _asr_cache.clear()
+    import gc
+
+    gc.collect()
     try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _unload_ollama_models() -> None:
+    """Evict idle Ollama models (QOC is their only user) before STT claims the GPU."""
+    if not _env_flag("RELEASE_ASR_AFTER_STT", True):
+        return
+    import urllib.request
+
+    host = (os.getenv("OLLAMA_HOST") or "http://127.0.0.1:11434").rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{host}/api/ps", timeout=5) as resp:
+            loaded = json.loads(resp.read()).get("models") or []
+        for m in loaded:
+            body = json.dumps({"model": m.get("name"), "keep_alive": 0}).encode("utf-8")
+            req = urllib.request.Request(
+                f"{host}/api/generate", data=body, headers={"Content-Type": "application/json"}
+            )
+            urllib.request.urlopen(req, timeout=30).read()
+    except Exception:
+        pass
+
+
+def _env_flag(key: str, default: bool) -> bool:
+    raw = (os.getenv(key) or "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _parse_qacc_scores(raw: str) -> dict[str, Any]:
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise HTTPException(400, f"qacc_scores must be JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise HTTPException(400, "qacc_scores must be a JSON object")
+    return data
+
+
+def _batch_path(batch_id: str) -> Path:
+    return BATCHES_DIR / f"{batch_id}.json"
+
+
+def _persist_batch(batch: dict[str, Any]) -> None:
+    path = _batch_path(str(batch["id"]))
+    path.write_text(json.dumps(batch, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _set_batch(batch_id: str, **fields: Any) -> None:
+    with _batches_lock:
+        batch = _batches.setdefault(batch_id, {"id": batch_id})
+        batch.update(fields)
+        batch["updated_at"] = datetime.now(timezone.utc).isoformat()
+        snapshot = dict(batch)
+    try:
+        _persist_batch(snapshot)
+    except OSError:
+        pass
+
+
+def _load_batch(batch_id: str) -> dict[str, Any] | None:
+    with _batches_lock:
+        batch = _batches.get(batch_id)
+        if batch:
+            return dict(batch)
+    path = _batch_path(batch_id)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    data.setdefault("id", batch_id)
+    with _batches_lock:
+        _batches[batch_id] = data
+    return dict(data)
+
+
+def _parse_manifest(raw: str) -> dict[str, dict[str, Any]]:
+    """Parse JSON array/object or CSV into filename → metadata map."""
+    text = (raw or "").strip()
+    if not text:
+        return {}
+
+    # JSON array or {filename: {...}}
+    if text[0] in "[{":
+        try:
+            data = json.loads(text)
+        except ValueError as exc:
+            raise HTTPException(400, f"manifest JSON invalid: {exc}") from exc
+        rows: list[dict[str, Any]]
+        if isinstance(data, dict):
+            rows = [{"filename": k, **(v if isinstance(v, dict) else {})} for k, v in data.items()]
+        elif isinstance(data, list):
+            rows = [r for r in data if isinstance(r, dict)]
+        else:
+            raise HTTPException(400, "manifest must be a JSON array or object")
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            name = str(r.get("filename") or r.get("file") or r.get("source_name") or "").strip()
+            if not name:
+                continue
+            out[Path(name).name.lower()] = r
+        return out
+
+    # CSV: filename,call_id,officer_id,call_category,qacc_overall,<param_id>...
+    import csv
+    from io import StringIO
+
+    reader = csv.DictReader(StringIO(text))
+    if not reader.fieldnames:
+        raise HTTPException(400, "manifest CSV has no header")
+    out = {}
+    meta_keys = {"filename", "file", "source_name", "call_id", "officer_id", "call_category", "qacc_overall"}
+    for row in reader:
+        name = (
+            (row.get("filename") or row.get("file") or row.get("source_name") or "")
+            .strip()
+        )
+        if not name:
+            continue
+        scores: dict[str, Any] = {}
+        for k, v in row.items():
+            if not k or k.strip().lower() in meta_keys:
+                continue
+            val = (v or "").strip()
+            if val == "":
+                continue
+            try:
+                scores[k.strip()] = float(val)
+            except ValueError:
+                scores[k.strip()] = val
+        entry: dict[str, Any] = {
+            "filename": Path(name).name,
+            "call_id": (row.get("call_id") or "").strip(),
+            "officer_id": (row.get("officer_id") or "").strip(),
+            "call_category": (row.get("call_category") or "").strip(),
+        }
+        overall_raw = (row.get("qacc_overall") or "").strip()
+        if overall_raw != "":
+            try:
+                entry["qacc_overall"] = float(overall_raw)
+            except ValueError as exc:
+                raise HTTPException(400, f"Invalid qacc_overall for {name}") from exc
+        if scores:
+            entry["qacc_scores"] = scores
+        out[Path(name).name.lower()] = entry
+    return out
+
+
+def _run_batch_queue(batch_id: str, queue: list[dict[str, Any]]) -> None:
+    """Process sample calls one-by-one (GPU-safe sequential)."""
+    total = len(queue)
+    done = 0
+    failed = 0
+    _set_batch(batch_id, status="running", message=f"Processing 0/{total}")
+    for item in queue:
+        job_id = item["job_id"]
+        _set_batch(
+            batch_id,
+            current_job_id=job_id,
+            current_file=item.get("source_name"),
+            message=f"Processing {done + 1}/{total}: {item.get('source_name')}",
+            progress=round(done / total, 3) if total else 1.0,
+        )
+        try:
+            _run_pipeline(
+                job_id=job_id,
+                audio_path=Path(item["audio_path"]),
+                stt_engine=item["stt_engine"],
+                llm_model=item["llm_model"],
+                call_id=item["call_id"],
+                officer_id=item["officer_id"],
+                call_category=item["call_category"],
+                qacc_overall=item.get("qacc_overall"),
+                qacc_scores=item.get("qacc_scores") or {},
+                force_stt=bool(item.get("force_stt")),
+            )
+            job = _load_job(job_id) or {}
+            if job.get("status") == "error":
+                failed += 1
+        except Exception:
+            failed += 1
+            _set_job(
+                job_id,
+                status="error",
+                stage="error",
+                progress=1.0,
+                message="Batch item failed",
+                error=traceback.format_exc()[-2000:],
+            )
+        done += 1
+
+    status = "done" if failed == 0 else ("done_with_errors" if done > failed else "error")
+    _set_batch(
+        batch_id,
+        status=status,
+        stage="done",
+        progress=1.0,
+        current_job_id=None,
+        current_file=None,
+        completed=done,
+        failed=failed,
+        message=f"Completed {done}/{total}" + (f" ({failed} failed)" if failed else ""),
+    )
+
+
+def _audio_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _stt_cache_key(audio_path: Path, stt_engine: str, whisper_model: str) -> str:
+    """Cache key includes a settings fingerprint so tuning invalidates old STT."""
+    import transcribe as tr
+
+    digest = _audio_sha256(audio_path)
+    settings = (
+        f"v4-resplit-energy|max_speech={getattr(tr, 'WHISPER_MAX_SPEECH_S', '')}"
+        f"|digit_gap={getattr(tr, 'DIGIT_MERGE_GAP_S', '')}"
+        f"|beams={getattr(tr, 'BEAMS_DEFAULT', '')}"
+        f"|cbeams={getattr(tr, 'CUSTOMER_BEAMS', '')}"
+    )
+    raw = f"{stt_engine}|{whisper_model}|{digest}|{settings}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _stt_cache_path(key: str) -> Path:
+    return STT_CACHE_DIR / f"{key}.json"
+
+
+def _load_stt_cache(key: str) -> dict[str, Any] | None:
+    path = _stt_cache_path(key)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("turns"), list):
+        return None
+    return data
+
+
+def _save_stt_cache(key: str, result: dict[str, Any], *, stt_engine: str, whisper_model: str) -> None:
+    path = _stt_cache_path(key)
+    payload = {
+        "schema": "qoc_stt_cache_v1",
+        "stt_engine": stt_engine,
+        "whisper_model": whisper_model,
+        "cached_at": datetime.now(timezone.utc).isoformat(),
+        "turns": result.get("turns") or [],
+        "segments": result.get("segments") or [],
+        "stats": result.get("stats") or {},
+        "text": result.get("text") or "",
+        "file": result.get("file"),
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _turns_fingerprint(turns: list[dict[str, Any]]) -> str:
+    """Stable hash of STT turns so LLM cache keys off transcript content."""
+    slim = []
+    for t in turns or []:
+        slim.append(
+            {
+                "speaker": t.get("speaker"),
+                "start": t.get("start"),
+                "end": t.get("end"),
+                "text": (t.get("text") or "").strip(),
+            }
+        )
+    raw = json.dumps(slim, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _llm_cache_key(*, turns_fp: str, llm_model: str) -> str:
+    """Invalidate when correction settings / glossary / model change."""
+    backend = (os.getenv("LLM_BACKEND") or "ollama").strip().lower()
+    # Local Ollama never masks; cloud follows PII_MASKING.
+    pii_effective = "false" if backend == "ollama" else os.getenv("PII_MASKING", "true")
+    settings = (
+        f"v12-loan-phrases-dob-khush|backend={backend}"
+        f"|chunk={os.getenv('LLM_CHUNK_TURNS', '6')}"
+        f"|ctx={os.getenv('LLM_CONTEXT_TURNS', '4')}"
+        f"|seed={os.getenv('LLM_SEED', '42')}"
+        f"|recovery={os.getenv('LLM_STRUCTURED_RECOVERY', 'false')}"
+        f"|pii={pii_effective}"
+        f"|pii_names={os.getenv('PII_MASK_NAMES', 'true')}"
+        f"|glossary={os.getenv('LLM_GLOSSARY', '')}"
+    )
+    raw = f"{llm_model}|{turns_fp}|{settings}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _llm_cache_path(key: str) -> Path:
+    return LLM_CACHE_DIR / f"{key}.json"
+
+
+def _load_llm_cache(key: str) -> dict[str, Any] | None:
+    path = _llm_cache_path(key)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("corrected_turns"), list):
+        return None
+    return data
+
+
+def _save_llm_cache(key: str, corrected: dict[str, Any], *, llm_model: str) -> None:
+    path = _llm_cache_path(key)
+    payload = {
+        "schema": "qoc_llm_cache_v1",
+        "llm_model": llm_model,
+        "cached_at": datetime.now(timezone.utc).isoformat(),
+        "corrected_turns": corrected.get("corrected_turns") or [],
+        "stats": corrected.get("stats") or {},
+    }
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _validate_qacc_bounds(
+    call_category: str, qacc_scores: dict[str, Any], qacc_overall: float | None
+) -> None:
+    """Reject scores above parameter max or overall outside 0–100."""
+    from api.criteria import get_template
+
+    if qacc_overall is not None and (qacc_overall < 0 or qacc_overall > 100):
+        raise HTTPException(400, "qacc_overall must be between 0 and 100")
+    try:
+        template = get_template(call_category)
+    except KeyError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    max_by_id = {p["id"]: float(p["max_points"]) for p in template["parameters"]}
+    for pid, val in (qacc_scores or {}).items():
+        if pid not in max_by_id:
+            continue
+        score = val.get("score") if isinstance(val, dict) else val
+        if score is None or (isinstance(score, str) and not str(score).strip()):
+            continue
+        try:
+            num = float(score)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, f"Invalid score for {pid}") from exc
+        if num < 0 or num > max_by_id[pid]:
+            raise HTTPException(
+                400,
+                f"{pid} score {num} exceeds max {max_by_id[pid]}",
+            )
+
+
+def _require_complete_intake(
+    *,
+    label: str,
+    call_id: str,
+    officer_id: str,
+    call_category: str,
+    qacc_overall: float | None,
+    qacc_scores: dict[str, Any],
+) -> None:
+    """Reject incomplete QACC intake (batch must not run on empty defaults)."""
+    from api.criteria import get_template
+
+    errors: list[str] = []
+    if not (call_id or "").strip():
+        errors.append(f"{label}: call_id is required")
+    if not (officer_id or "").strip() or (officer_id or "").strip().lower() == "unknown":
+        errors.append(f"{label}: officer_id is required")
+    try:
+        template = get_template(call_category)
+    except KeyError:
+        errors.append(f"{label}: invalid call_category “{call_category}”")
+        raise HTTPException(400, "; ".join(errors))
+    if qacc_overall is None:
+        errors.append(f"{label}: qacc_overall is required (0–100)")
+    for p in template["parameters"]:
+        if p.get("allow_na"):
+            continue
+        pid = p["id"]
+        val = (qacc_scores or {}).get(pid)
+        score = val.get("score") if isinstance(val, dict) else val
+        if score is None or (isinstance(score, str) and not str(score).strip()):
+            errors.append(f"{label}: {pid} score is required")
+            continue
+        try:
+            num = float(score)
+        except (TypeError, ValueError):
+            errors.append(f"{label}: {pid} must be a number")
+            continue
+        if num < 0 or num > float(p["max_points"]):
+            errors.append(f"{label}: {pid} must be 0–{p['max_points']}")
+    if errors:
+        raise HTTPException(400, "; ".join(errors[:12]))
+
+
+def _run_pipeline(
+    job_id: str,
+    audio_path: Path,
+    stt_engine: str,
+    llm_model: str,
+    *,
+    call_id: str,
+    officer_id: str,
+    call_category: str,
+    qacc_overall: float | None,
+    qacc_scores: dict[str, Any],
+    force_stt: bool = False,
+) -> None:
+    def _abort_if_cancelled() -> bool:
+        if not _job_cancelled(job_id):
+            return False
+        if job_id not in _eval_purged:
+            _set_job(
+                job_id,
+                status="cancelled",
+                stage="cancelled",
+                progress=1.0,
+                message="Cancelled",
+            )
+        return True
+
+    try:
+        from api.reevaluation import reevaluate_call, validate_intake
+
+        if _abort_if_cancelled():
+            return
+
+        blockers = validate_intake(
+            has_audio=audio_path.is_file() and audio_path.stat().st_size > 0,
+            call_category=call_category,
+            qacc_scores=qacc_scores,
+            qacc_overall=qacc_overall,
+        )
+        if blockers:
+            _set_job(
+                job_id,
+                status="done",
+                stage="done",
+                progress=1.0,
+                message="; ".join(blockers),
+                result={
+                    "file": audio_path.name,
+                    "source_name": (_jobs.get(job_id) or {}).get("source_name") or audio_path.name,
+                    "stt_engine": stt_engine,
+                    "llm_model": llm_model,
+                    "turn_count": 0,
+                    "dialogue": "",
+                    "reevaluation": {
+                        "schema": "qace_reevaluation_v1",
+                        "call_id": call_id,
+                        "officer_id": officer_id,
+                        "call_category": call_category,
+                        "classification": "unable_to_evaluate",
+                        "classification_label": "Unable to evaluate",
+                        "exception_reason": "; ".join(blockers),
+                        "qacc": {"overall": qacc_overall, "parameter_scores": qacc_scores},
+                        "ai": {"overall": None, "parameter_scores": {}},
+                        "comparisons": [],
+                        "discrepancies": [],
+                        "proposed_revised_score": None,
+                        "confirmed_score": None,
+                        "review_status": "unable_to_evaluate",
+                        "provisional": True,
+                    },
+                },
+            )
+            return
+
+        if _abort_if_cancelled():
+            return
+
         _set_job(job_id, status="running", stage="stt", progress=0.1, message="Transcribing…")
 
         import transcribe as tr
-        from api.analysis import summarize_dialogue_bullets
         from llm_correct import TranscriptCorrector, format_turns, write_corrected
 
-        # Align LLM backend with selected model id
-        if llm_model.startswith("qwen/") or "/" in llm_model:
+        # Align backend / API base with selected model id (UI can override .env)
+        known = next((o for o in LLM_OPTIONS if o["id"] == llm_model), None)
+        if known:
+            os.environ["LLM_BACKEND"] = str(known.get("backend") or "ollama")
+            if known.get("api_base"):
+                os.environ["LLM_API_BASE"] = str(known["api_base"])
+            llm_model = str(known.get("api_model") or known["id"])
+        elif llm_model.startswith(("gpt-", "o1", "o3", "o4")):
+            os.environ["LLM_BACKEND"] = "openai"
+            os.environ["LLM_API_BASE"] = "https://api.openai.com/v1"
+        elif llm_model.startswith("groq/"):
+            os.environ["LLM_BACKEND"] = "openai"
+            os.environ["LLM_API_BASE"] = "https://api.groq.com/openai/v1"
+            llm_model = llm_model.split("groq/", 1)[-1]
+        elif llm_model.startswith("qwen/") or "/" in llm_model:
             os.environ["LLM_BACKEND"] = "openrouter"
+            os.environ["LLM_API_BASE"] = "https://openrouter.ai/api/v1"
         elif ":" in llm_model:
             os.environ["LLM_BACKEND"] = "ollama"
         os.environ["LLM_MODEL"] = llm_model
+        # Keep API base aligned when option did not set one explicitly
+        if os.environ.get("LLM_BACKEND") == "openai":
+            base = (os.getenv("LLM_API_BASE") or "").lower()
+            if "openrouter" in base or not base:
+                os.environ["LLM_API_BASE"] = "https://api.openai.com/v1"
+        elif os.environ.get("LLM_BACKEND") == "openrouter":
+            base = (os.getenv("LLM_API_BASE") or "").lower()
+            if "openai.com" in base or "groq.com" in base or not base:
+                os.environ["LLM_API_BASE"] = "https://openrouter.ai/api/v1"
 
         tr.configure_output_dirs(stt_engine, whisper_model=tr.WHISPER_MODEL)
-        asr = _get_asr(stt_engine)
+        cache_key = _stt_cache_key(audio_path, stt_engine, tr.WHISPER_MODEL)
+        cached = None if force_stt else _load_stt_cache(cache_key)
+        stt_from_cache = False
 
-        keywords: list[str] = []
-        if tr.KEYWORDS_FILE.exists():
-            keywords = [
-                k.strip()
-                for k in tr.KEYWORDS_FILE.read_text(encoding="utf-8").splitlines()
-                if k.strip() and not k.startswith("#")
-            ]
-
-        if stt_engine == "moss":
-            result = tr.process_file_moss(audio_path, asr, keywords)
-        else:
-            result = tr.process_file(
-                audio_path,
-                asr,
-                tr.TOP_DB_DEFAULT,
-                keywords,
-                from_cleaned=False,
+        if cached is not None:
+            result = {
+                "file": audio_path.name,
+                "turns": cached.get("turns") or [],
+                "segments": cached.get("segments") or [],
+                "stats": cached.get("stats") or {},
+                "text": cached.get("text") or "",
+            }
+            stt_from_cache = True
+            _set_job(
+                job_id,
+                stage="stt",
+                progress=0.4,
+                message="STT cache hit — skipping Whisper…",
+                stt_cache="hit",
             )
+        else:
+            _unload_ollama_models()
+            asr = _get_asr(stt_engine)
+            keywords: list[str] = []
+            if tr.KEYWORDS_FILE.exists():
+                keywords = [
+                    k.strip()
+                    for k in tr.KEYWORDS_FILE.read_text(encoding="utf-8").splitlines()
+                    if k.strip() and not k.startswith("#")
+                ]
+
+            if stt_engine == "moss":
+                result = tr.process_file_moss(audio_path, asr, keywords)
+            else:
+                result = tr.process_file(
+                    audio_path,
+                    asr,
+                    tr.TOP_DB_DEFAULT,
+                    keywords,
+                )
+            try:
+                _save_stt_cache(
+                    cache_key, result, stt_engine=stt_engine, whisper_model=tr.WHISPER_MODEL
+                )
+            except OSError:
+                pass
+            _set_job(job_id, stt_cache="miss")
+            del asr
+            _release_asr()
 
         turns = result.get("turns") or []
+        if _abort_if_cancelled():
+            return
         _set_job(
             job_id,
             stage="llm",
-            progress=0.55,
+            progress=0.45,
             message="Correcting dialogue…",
             stt_turns=len(turns),
+            stt_cache="hit" if stt_from_cache else "miss",
         )
 
         corrector = TranscriptCorrector(model=llm_model)
-        corrected = corrector.correct_result(result)
-        fixed = corrected.get("corrected_turns") or turns
-        write_corrected(
-            tr.LLM_TXT_DIR / audio_path.stem,
-            corrected,
-            source_stem=audio_path.stem,
+        if corrector.pii_masking:
+            corrector.payload_log = RUNS_DIR / "cloud_payloads" / f"{job_id}.jsonl"
+        turns_fp = _turns_fingerprint(turns)
+        llm_key = _llm_cache_key(turns_fp=turns_fp, llm_model=llm_model)
+        llm_cached = None if force_stt else _load_llm_cache(llm_key)
+        llm_from_cache = False
+        if llm_cached is not None:
+            fixed = llm_cached.get("corrected_turns") or turns
+            corrected = {
+                "corrected_turns": fixed,
+                "stats": llm_cached.get("stats") or {"cache": "hit"},
+            }
+            llm_from_cache = True
+            _set_job(
+                job_id,
+                stage="llm",
+                progress=0.65,
+                message="LLM correction cache hit — skipping rewrite…",
+                llm_cache="hit",
+            )
+        else:
+            corrected = corrector.correct_result(result)
+            fixed = corrected.get("corrected_turns") or turns
+            try:
+                _save_llm_cache(llm_key, corrected, llm_model=llm_model)
+            except OSError:
+                pass
+            _set_job(job_id, llm_cache="miss")
+        write_corrected(tr.LLM_TXT_DIR / audio_path.stem, corrected, source_stem=audio_path.stem)
+
+        if _abort_if_cancelled():
+            return
+        _set_job(job_id, stage="reevaluation", progress=0.7, message="QACE parameter scoring…")
+        # correct_result() already detected names; a cache hit skipped it.
+        if llm_from_cache:
+            corrector.prime_pii(fixed)
+        reevaluation = reevaluate_call(
+            fixed,
+            call_category=call_category,
+            qacc_scores=qacc_scores,
+            qacc_overall=qacc_overall,
+            corrector=corrector,
+            call_id=call_id,
+            officer_id=officer_id,
+            force_score=force_stt,
         )
 
-        _set_job(job_id, stage="analysis", progress=0.8, message="Writing English summary…")
-        bullets = summarize_dialogue_bullets(fixed, corrector=corrector)
-
         with _jobs_lock:
-            source_name = (_jobs.get(job_id) or {}).get("source_name") or audio_path.name
+            meta = _jobs.get(job_id) or {}
+            source_name = meta.get("source_name") or audio_path.name
+            cache_flag = meta.get("stt_cache")
+            llm_flag = meta.get("llm_cache")
+
+        stt_flag = cache_flag or ("hit" if stt_from_cache else "miss")
+        llm_flag = llm_flag or ("hit" if llm_from_cache else "miss")
+        score_flag = reevaluation.get("score_cache") or "miss"
+        cache_keys = {
+            "stt": cache_key,
+            "llm": llm_key,
+            "score": reevaluation.get("score_cache_key"),
+        }
+
         _set_job(
             job_id,
             status="done",
             stage="done",
             progress=1.0,
-            message="Complete",
+            message=reevaluation.get("classification_label") or "Complete",
+            cache_keys=cache_keys,
             result={
                 "file": audio_path.name,
                 "source_name": source_name,
                 "stt_engine": stt_engine,
                 "llm_model": llm_model,
-                "bullets": bullets,
+                "stt_cache": stt_flag,
+                "llm_cache": llm_flag,
+                "score_cache": score_flag,
+                "cache_keys": cache_keys,
                 "dialogue": format_turns(fixed),
                 "turn_count": len(fixed),
+                "reevaluation": reevaluation,
+                # Keep light CX summary text from AI if present
+                "bullets": [],
+            },
+            audit={
+                "criteria_version": reevaluation.get("criteria_version"),
+                "classification": reevaluation.get("classification"),
+                "processed_at": datetime.now(timezone.utc).isoformat(),
+                "stt_cache": stt_flag,
+                "llm_cache": llm_flag,
+                "score_cache": score_flag,
+                "cache_keys": cache_keys,
+                "pii_masking": {
+                    "enabled": corrector.pii_masking,
+                    "masked": corrector.redactor.stats(),
+                },
             },
         )
     except Exception as exc:
+        if _job_cancelled(job_id):
+            return
         _set_job(
             job_id,
             status="error",
@@ -287,19 +1460,52 @@ def _run_pipeline(job_id: str, audio_path: Path, stt_engine: str, llm_model: str
         )
 
 
+@app.on_event("startup")
+def _startup_eval_queue() -> None:
+    """Recover any queued jobs and start the single global worker."""
+    _ensure_eval_worker()
+    try:
+        _recover_eval_queue()
+    except Exception:
+        traceback.print_exc()
+
+
 @app.get("/api/health")
 def health():
-    return {"ok": True}
+    with _eval_queue_lock:
+        active = _eval_active_job_id
+        pending = len(_eval_queue)
+    return {"ok": True, "eval_active": active, "eval_queued": pending}
 
 
 @app.get("/api/options")
 def options():
+    from api.criteria import CALL_CATEGORIES, list_templates
+
     default_llm = os.getenv("LLM_MODEL", LLM_OPTIONS[0]["id"])
-    default_stt = "whisper"
     return {
         "stt": STT_OPTIONS,
         "llm": LLM_OPTIONS,
-        "defaults": {"stt": default_stt, "llm": default_llm},
+        "call_categories": CALL_CATEGORIES,
+        "criteria_templates": [
+            {
+                "category": t["category"],
+                "label": t["label"],
+                "version": t["version"],
+                "parameters": [
+                    {
+                        "id": p["id"],
+                        "name": p["name"],
+                        "max_points": p["max_points"],
+                        "rule": p["rule"],
+                        "allow_na": p.get("allow_na", False),
+                    }
+                    for p in t["parameters"]
+                ],
+            }
+            for t in list_templates()
+        ],
+        "defaults": {"stt": "whisper", "llm": default_llm, "call_category": "inbound"},
     }
 
 
@@ -308,16 +1514,34 @@ async def analyze(
     file: UploadFile = File(...),
     stt_engine: str = Form("whisper"),
     llm_model: str = Form(""),
+    call_id: str = Form(""),
+    officer_id: str = Form(""),
+    call_category: str = Form("inbound"),
+    qacc_overall: str = Form(""),
+    qacc_scores: str = Form("{}"),
+    evaluation_date: str = Form(""),
+    force_stt: str = Form("false"),
 ):
+    """FR-01 intake: recording + QACC evaluation metadata for secondary re-eval."""
     stt_engine = (stt_engine or "whisper").strip().lower()
     if stt_engine not in {o["id"] for o in STT_OPTIONS}:
         raise HTTPException(400, f"Unknown STT engine: {stt_engine}")
 
     llm_model = (llm_model or os.getenv("LLM_MODEL") or LLM_OPTIONS[0]["id"]).strip()
-    known = {o["id"] for o in LLM_OPTIONS}
-    if llm_model not in known:
-        # Allow custom id from .env / UI override
-        pass
+    call_category = (call_category or "inbound").strip().lower()
+    call_id = (call_id or "").strip() or Path(file.filename or "call").stem
+    officer_id = (officer_id or "").strip() or "unknown"
+    force = str(force_stt or "").strip().lower() in {"1", "true", "yes", "on"}
+
+    overall: float | None = None
+    if (qacc_overall or "").strip() != "":
+        try:
+            overall = float(qacc_overall)
+        except ValueError as exc:
+            raise HTTPException(400, "qacc_overall must be a number") from exc
+
+    scores = _parse_qacc_scores(qacc_scores)
+    _validate_qacc_bounds(call_category, scores, overall)
 
     raw_name = file.filename or "call.wav"
     ext = Path(raw_name).suffix.lower() or ".wav"
@@ -332,6 +1556,21 @@ async def analyze(
         raise HTTPException(400, "Empty upload")
     dest.write_bytes(data)
 
+    pipeline = {
+        "audio_path": str(dest),
+        "stt_engine": stt_engine,
+        "llm_model": llm_model,
+        "call_id": call_id,
+        "officer_id": officer_id,
+        "call_category": call_category,
+        "qacc_overall": overall,
+        "qacc_scores": scores,
+        "force_stt": force,
+    }
+    # Ensure a prior delete of this id (extremely rare) can't block create persist.
+    with _eval_queue_lock:
+        _eval_purged.discard(job_id)
+        _eval_cancel_requested.discard(job_id)
     _set_job(
         job_id,
         status="queued",
@@ -342,18 +1581,249 @@ async def analyze(
         source_name=Path(raw_name).name,
         stt_engine=stt_engine,
         llm_model=llm_model,
+        call_id=call_id,
+        officer_id=officer_id,
+        call_category=call_category,
+        evaluation_date=(evaluation_date or "").strip() or None,
+        qacc_overall=overall,
+        force_stt=force,
+        pipeline=pipeline,
         created_at=datetime.now(timezone.utc).isoformat(),
         result=None,
         error=None,
     )
+    position = _enqueue_job(job_id)
+    return {
+        "job_id": job_id,
+        "queue_position": position,
+        "message": "Queued" if position <= 1 else f"Queued — position {position}",
+    }
 
-    thread = threading.Thread(
-        target=_run_pipeline,
-        args=(job_id, dest, stt_engine, llm_model),
-        daemon=True,
+
+@app.post("/api/analyze-batch")
+async def analyze_batch(
+    files: list[UploadFile] = File(...),
+    manifest: str = Form(""),
+    stt_engine: str = Form("whisper"),
+    llm_model: str = Form(""),
+    call_category: str = Form("inbound"),
+    officer_id: str = Form(""),
+    qacc_overall: str = Form(""),
+    qacc_scores: str = Form("{}"),
+    force_stt: str = Form("false"),
+    require_complete_intake: str = Form("true"),
+):
+    """FR-01 batch intake: QACC sample package (many recordings + optional manifest)."""
+    if not files:
+        raise HTTPException(400, "Upload at least one audio file")
+
+    stt_engine = (stt_engine or "whisper").strip().lower()
+    if stt_engine not in {o["id"] for o in STT_OPTIONS}:
+        raise HTTPException(400, f"Unknown STT engine: {stt_engine}")
+
+    llm_model = (llm_model or os.getenv("LLM_MODEL") or LLM_OPTIONS[0]["id"]).strip()
+    default_category = (call_category or "inbound").strip().lower()
+    default_officer = (officer_id or "").strip()
+    force = str(force_stt or "").strip().lower() in {"1", "true", "yes", "on"}
+    strict = str(require_complete_intake or "true").strip().lower() in {"1", "true", "yes", "on"}
+
+    default_overall: float | None = None
+    if (qacc_overall or "").strip() != "":
+        try:
+            default_overall = float(qacc_overall)
+        except ValueError as exc:
+            raise HTTPException(400, "qacc_overall must be a number") from exc
+
+    default_scores = _parse_qacc_scores(qacc_scores)
+    by_name = _parse_manifest(manifest)
+    has_manifest = bool((manifest or "").strip())
+
+    if has_manifest and not by_name:
+        raise HTTPException(400, "Manifest could not be parsed or has no rows")
+
+    if strict and not has_manifest:
+        _require_complete_intake(
+            label="defaults",
+            call_id="batch-default",
+            officer_id=default_officer,
+            call_category=default_category,
+            qacc_overall=default_overall,
+            qacc_scores=default_scores,
+        )
+
+    batch_id = uuid.uuid4().hex[:12]
+    items_meta: list[dict[str, Any]] = []
+    job_ids: list[str] = []
+    total_files = len(files)
+
+    for batch_index, upload in enumerate(files, start=1):
+        raw_name = upload.filename or "call.wav"
+        display = Path(raw_name).name
+        ext = Path(display).suffix.lower() or ".wav"
+        if ext not in AUDIO_EXTS:
+            raise HTTPException(400, f"Unsupported audio type for {display}: {ext}")
+
+        meta = by_name.get(display.lower()) or by_name.get(Path(display).stem.lower()) or {}
+        if has_manifest and not meta:
+            raise HTTPException(400, f"No manifest row for “{display}”")
+
+        category = str(meta.get("call_category") or default_category).strip().lower()
+        call_id = str(meta.get("call_id") or ("" if has_manifest else Path(display).stem)).strip()
+        officer = str(meta.get("officer_id") or default_officer).strip()
+
+        overall = default_overall
+        if meta.get("qacc_overall") is not None and str(meta.get("qacc_overall")).strip() != "":
+            try:
+                overall = float(meta["qacc_overall"])
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(400, f"Invalid qacc_overall for {display}") from exc
+
+        scores = dict(default_scores)
+        raw_scores = meta.get("qacc_scores")
+        if isinstance(raw_scores, dict):
+            scores.update(raw_scores)
+        elif isinstance(raw_scores, str) and raw_scores.strip():
+            scores.update(_parse_qacc_scores(raw_scores))
+        # CSV flattens param columns into the row itself
+        if has_manifest and meta:
+            for k, v in meta.items():
+                if k in {
+                    "filename",
+                    "file",
+                    "source_name",
+                    "call_id",
+                    "officer_id",
+                    "call_category",
+                    "qacc_overall",
+                    "qacc_scores",
+                }:
+                    continue
+                if v is None or (isinstance(v, str) and not str(v).strip()):
+                    continue
+                if k not in scores:
+                    try:
+                        scores[k] = float(v)
+                    except (TypeError, ValueError):
+                        scores[k] = v
+
+        if strict:
+            _require_complete_intake(
+                label=display,
+                call_id=call_id or Path(display).stem,
+                officer_id=officer,
+                call_category=category,
+                qacc_overall=overall,
+                qacc_scores=scores,
+            )
+            if not call_id:
+                call_id = Path(display).stem
+
+        _validate_qacc_bounds(category, scores, overall)
+
+        data = await upload.read()
+        if not data:
+            raise HTTPException(400, f"Empty upload: {display}")
+
+        job_id = uuid.uuid4().hex[:12]
+        stem = f"{_safe_stem(display)}_{job_id}"
+        dest = UPLOAD_DIR / f"{stem}{ext}"
+        dest.write_bytes(data)
+
+        pipeline = {
+            "audio_path": str(dest),
+            "stt_engine": stt_engine,
+            "llm_model": llm_model,
+            "call_id": call_id,
+            "officer_id": officer,
+            "call_category": category,
+            "qacc_overall": overall,
+            "qacc_scores": scores,
+            "force_stt": force,
+        }
+        _set_job(
+            job_id,
+            status="queued",
+            stage="queued",
+            progress=0.0,
+            message=f"Queued · batch {batch_index}/{total_files}",
+            file=dest.name,
+            source_name=display,
+            stt_engine=stt_engine,
+            llm_model=llm_model,
+            call_id=call_id,
+            officer_id=officer,
+            call_category=category,
+            qacc_overall=overall,
+            force_stt=force,
+            batch_id=batch_id,
+            batch_index=batch_index,
+            batch_total=total_files,
+            pipeline=pipeline,
+            created_at=datetime.now(timezone.utc).isoformat(),
+            result=None,
+            error=None,
+        )
+        job_ids.append(job_id)
+        items_meta.append(
+            {
+                "job_id": job_id,
+                "source_name": display,
+                "call_id": call_id,
+                "officer_id": officer,
+                "call_category": category,
+            }
+        )
+
+    _set_batch(
+        batch_id,
+        status="queued",
+        stage="queued",
+        progress=0.0,
+        message=f"Queued {len(job_ids)} calls",
+        total=len(job_ids),
+        completed=0,
+        failed=0,
+        items=items_meta,
+        job_ids=job_ids,
+        stt_engine=stt_engine,
+        llm_model=llm_model,
+        created_at=datetime.now(timezone.utc).isoformat(),
     )
-    thread.start()
-    return {"job_id": job_id}
+
+    for jid in job_ids:
+        _enqueue_job(jid)
+    _sync_batch_progress(batch_id)
+    return {"batch_id": batch_id, "total": len(job_ids), "job_ids": job_ids}
+
+
+@app.get("/api/batches/{batch_id}")
+def batch_status(batch_id: str):
+    batch = _load_batch(batch_id)
+    if not batch:
+        raise HTTPException(404, "Batch not found")
+    # Recompute so purged jobs (missing on disk) flip the batch to terminal.
+    _sync_batch_progress(batch_id)
+    batch = _load_batch(batch_id) or batch
+    items = []
+    for job_id in batch.get("job_ids") or []:
+        job = _load_job(str(job_id)) or {}
+        items.append(
+            {
+                "job_id": job_id,
+                "source_name": job.get("source_name") or job.get("file"),
+                "call_id": job.get("call_id"),
+                "status": job.get("status") or ("cancelled" if not job else None),
+                "stage": job.get("stage"),
+                "progress": job.get("progress"),
+                "message": job.get("message"),
+                "classification": ((job.get("result") or {}).get("reevaluation") or {}).get(
+                    "classification"
+                ),
+            }
+        )
+    out = dict(batch)
+    out["items"] = items
+    return JSONResponse(out)
 
 
 @app.get("/api/jobs/{job_id}")
@@ -366,13 +1836,928 @@ def job_status(job_id: str):
 
 @app.get("/api/runs")
 def list_runs():
-    """Completed analysis runs for comparison (filename + STT/LLM)."""
-    return {"runs": _list_runs()}
+    """Completed sessions (finished evaluations, failures, cancellations)."""
+    return {
+        "runs": _list_runs(statuses={"done", "error", "cancelled"}),
+    }
+
+
+@app.get("/api/queue")
+def list_queue():
+    """Global evaluation queue: running + waiting (single and batch share this)."""
+    # Drop legacy/interrupted rows that can never run (stops endless UI polling).
+    _sweep_orphaned_queue_jobs()
+    items = _list_queue_sessions()
+    with _eval_queue_lock:
+        active = _eval_active_job_id
+    return {
+        "active_job_id": active,
+        "count": len(items),
+        "items": items,
+    }
 
 
 @app.get("/api/runs/{job_id}")
 def get_run(job_id: str):
     job = _load_job(job_id)
+    if not job:
+        raise HTTPException(404, "Run not found")
+    # Allow polling in-progress jobs from Sessions / Queue UI
+    return JSONResponse(job)
+
+
+@app.post("/api/runs/{job_id}/review")
+def review_run(job_id: str, body: ReviewBody):
+    """FR-09 QACE confirm / reject / correct."""
+    from api.reevaluation import apply_review
+
+    job = _load_job(job_id)
     if not job or job.get("status") != "done":
         raise HTTPException(404, "Run not found")
-    return JSONResponse(job)
+    result = job.get("result") or {}
+    reevaluation = result.get("reevaluation")
+    if not isinstance(reevaluation, dict):
+        raise HTTPException(400, "Run has no re-evaluation payload")
+    try:
+        updated = apply_review(
+            reevaluation,
+            decision=body.decision,
+            reviewer=body.reviewer,
+            reason=body.reason,
+            corrected_score=body.corrected_score,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    result = dict(result)
+    result["reevaluation"] = updated
+    audit = list(job.get("audit_trail") or [])
+    if job.get("audit"):
+        audit.append(job["audit"])
+    audit.append(
+        {
+            "event": "review",
+            "decision": body.decision,
+            "reviewer": body.reviewer,
+            "at": datetime.now(timezone.utc).isoformat(),
+            "confirmed_score": updated.get("confirmed_score"),
+        }
+    )
+    _set_job(job_id, result=result, audit_trail=audit, message=updated.get("classification_label"))
+    return JSONResponse(_load_job(job_id) or {"id": job_id, "result": result})
+
+
+def _payload_log_path(job_id: str) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{6,32}", job_id or ""):
+        raise HTTPException(400, "Invalid run id")
+    return RUNS_DIR / "cloud_payloads" / f"{job_id}.jsonl"
+
+
+def _request_purpose(messages: list[dict]) -> str:
+    system = next((m.get("content") or "" for m in messages if m.get("role") == "system"), "")
+    user = next((m.get("content") or "" for m in reversed(messages) if m.get("role") == "user"), "")
+    if "QACE secondary call-quality evaluator" in system:
+        return "QACE parameter scoring"
+    if "QA analyst" in system:
+        return "Call analysis"
+    if user.startswith("Recover structured numeric values"):
+        return "Structured-value recovery"
+    return "Dialogue correction"
+
+
+@app.get("/api/runs/{job_id}/cloud-payloads")
+def cloud_payloads(job_id: str):
+    """Exactly what was sent to the LLM for this run (already masked when enabled)."""
+    path = _payload_log_path(job_id)
+    job = _load_job(job_id) or {}
+    requests: list[dict[str, Any]] = []
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            messages = entry.get("messages") or []
+            entry["purpose"] = _request_purpose(messages)
+            requests.append(entry)
+    return {
+        "id": job_id,
+        "logged": path.is_file(),
+        "pii_masking": (job.get("audit") or {}).get("pii_masking"),
+        "requests": requests,
+    }
+
+
+def _safe_unlink(path: Path) -> bool:
+    try:
+        if path.is_file():
+            path.unlink()
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _resolve_cache_keys(job: dict[str, Any]) -> dict[str, str | None]:
+    """Resolve STT/LLM/score cache keys from stored keys or reconstructable fields."""
+    result = job.get("result") or {}
+    keys = dict(job.get("cache_keys") or result.get("cache_keys") or {})
+    if isinstance(job.get("audit"), dict):
+        for k, v in (job["audit"].get("cache_keys") or {}).items():
+            keys.setdefault(k, v)
+
+    upload_name = job.get("file") or result.get("file")
+    stt_engine = job.get("stt_engine") or result.get("stt_engine") or "whisper"
+    llm_model = job.get("llm_model") or result.get("llm_model") or ""
+    upload_path = UPLOAD_DIR / str(upload_name) if upload_name else None
+
+    stt_key = keys.get("stt")
+    if not stt_key and upload_path and upload_path.is_file():
+        try:
+            import transcribe as tr
+
+            stt_key = _stt_cache_key(upload_path, stt_engine, tr.WHISPER_MODEL)
+        except Exception:
+            stt_key = None
+
+    llm_key = keys.get("llm")
+    if not llm_key and stt_key:
+        cached = _load_stt_cache(str(stt_key))
+        if cached and llm_model:
+            turns_fp = _turns_fingerprint(cached.get("turns") or [])
+            llm_key = _llm_cache_key(turns_fp=turns_fp, llm_model=llm_model)
+
+    score_key = keys.get("score") or (result.get("reevaluation") or {}).get("score_cache_key")
+    if not score_key:
+        dialogue = result.get("dialogue")
+        category = (
+            job.get("call_category")
+            or (result.get("reevaluation") or {}).get("call_category")
+            or "inbound"
+        )
+        if dialogue and llm_model:
+            try:
+                from api.criteria import get_template
+                from api.reevaluation import _score_cache_key
+
+                score_key = _score_cache_key(str(dialogue), get_template(category), llm_model)
+            except Exception:
+                score_key = None
+
+    return {"stt": stt_key, "llm": llm_key, "score": score_key}
+
+
+def _cache_keys_in_use(exclude_job_id: str | None = None) -> set[str]:
+    """Cache key ids still referenced by other persisted runs (shared by audio content)."""
+    used: set[str] = set()
+    for path in RUNS_DIR.glob("*.json"):
+        if not _is_job_run_file(path):
+            continue
+        if exclude_job_id and path.stem == exclude_job_id:
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        keys = _resolve_cache_keys(data)
+        for val in keys.values():
+            if val:
+                used.add(str(val))
+    return used
+
+
+def _upload_names_in_use(exclude_job_id: str | None = None) -> set[str]:
+    """Upload filenames still referenced by other persisted runs."""
+    used: set[str] = set()
+    for path in RUNS_DIR.glob("*.json"):
+        if not _is_job_run_file(path):
+            continue
+        if exclude_job_id and path.stem == exclude_job_id:
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        result = data.get("result") or {}
+        name = data.get("file") or result.get("file")
+        if name:
+            used.add(str(name))
+    return used
+
+
+def _purge_run_artifacts(job_id: str, job: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Delete run JSON + upload + STT/LLM/score caches + payloads + transcript outputs."""
+    path = _run_path(job_id)
+    if job is None:
+        job = _load_job(job_id)
+    if job is None and path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            job = loaded if isinstance(loaded, dict) else {}
+        except (OSError, ValueError):
+            job = {}
+    job = job or {}
+    result = job.get("result") or {}
+    upload_name = job.get("file") or result.get("file")
+    removed: dict[str, Any] = {"run": False, "upload": False, "caches": [], "outputs": [], "kept_shared": []}
+
+    cache_keys = _resolve_cache_keys(job)
+    in_use = _cache_keys_in_use(exclude_job_id=job_id)
+    uploads_in_use = _upload_names_in_use(exclude_job_id=job_id)
+
+    def _unlink_cache(kind: str, key: str | None, path: Path) -> None:
+        if not key:
+            return
+        if key in in_use:
+            removed["kept_shared"].append(f"{kind}:{key}")
+            return
+        if _safe_unlink(path):
+            removed["caches"].append(f"{kind}:{key}")
+
+    # STT cache by key + by matching stored audio filename (job-specific copy only)
+    if cache_keys.get("stt"):
+        _unlink_cache("stt", str(cache_keys["stt"]), _stt_cache_path(str(cache_keys["stt"])))
+    if upload_name:
+        for cache_path in STT_CACHE_DIR.glob("*.json"):
+            try:
+                data = json.loads(cache_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and data.get("file") == upload_name:
+                # Filename-tagged STT entry is specific to this upload; safe to drop.
+                if _safe_unlink(cache_path):
+                    removed["caches"].append(f"stt-file:{cache_path.stem}")
+
+    if cache_keys.get("llm"):
+        _unlink_cache("llm", str(cache_keys["llm"]), _llm_cache_path(str(cache_keys["llm"])))
+
+    if cache_keys.get("score"):
+        try:
+            from api.reevaluation import SCORE_CACHE_DIR
+
+            score_path = SCORE_CACHE_DIR / f"{cache_keys['score']}.json"
+        except Exception:
+            score_path = ROOT / "score_cache" / f"{cache_keys['score']}.json"
+        _unlink_cache("score", str(cache_keys["score"]), score_path)
+
+    if _safe_unlink(RUNS_DIR / "cloud_payloads" / f"{job_id}.jsonl"):
+        removed["outputs"].append("cloud_payload")
+
+    if upload_name:
+        if str(upload_name) in uploads_in_use:
+            removed["kept_shared"].append(f"upload:{upload_name}")
+        else:
+            up = UPLOAD_DIR / str(upload_name)
+            try:
+                if up.is_file() and up.resolve().parent == UPLOAD_DIR.resolve():
+                    if _safe_unlink(up):
+                        removed["upload"] = True
+            except OSError:
+                pass
+            stem = Path(str(upload_name)).stem
+            # STT / LLM transcript artifacts for this upload stem
+            for folder in (
+                ROOT / "stt_output" / "transcripts",
+                ROOT / "llm_output" / "transcripts",
+                ROOT / "stt_moss" / "transcripts",
+                ROOT / "stt_gemma" / "transcripts",
+                ROOT / "stt_wav2vec2" / "transcripts",
+            ):
+                if not folder.is_dir():
+                    continue
+                for artifact in folder.glob(f"{stem}.*"):
+                    if _safe_unlink(artifact):
+                        removed["outputs"].append(str(artifact.relative_to(ROOT)))
+
+    if path.is_file():
+        if not _safe_unlink(path):
+            raise HTTPException(500, f"Could not delete run file for {job_id}")
+        removed["run"] = True
+
+    with _jobs_lock:
+        _jobs.pop(job_id, None)
+
+    # Drop job id from any batch manifests still on disk
+    for batch_path in BATCHES_DIR.glob("*.json"):
+        try:
+            batch = json.loads(batch_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(batch, dict):
+            continue
+        changed = False
+        job_ids = [j for j in (batch.get("job_ids") or []) if j != job_id]
+        if job_ids != (batch.get("job_ids") or []):
+            batch["job_ids"] = job_ids
+            changed = True
+        items = batch.get("items")
+        if isinstance(items, list):
+            filtered = [it for it in items if (it or {}).get("job_id") != job_id]
+            if len(filtered) != len(items):
+                batch["items"] = filtered
+                changed = True
+        if changed:
+            try:
+                batch_path.write_text(
+                    json.dumps(batch, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+            except OSError:
+                pass
+
+    return removed
+
+
+@app.delete("/api/runs/{job_id}")
+def delete_run(job_id: str):
+    path = _run_path(job_id)
+    job = _load_job(job_id)
+    if not path.is_file() and not job:
+        raise HTTPException(404, "Run not found")
+    batch_id = (job or {}).get("batch_id")
+    _request_cancel(job_id)
+    with _eval_queue_lock:
+        _eval_purged.add(job_id)
+        if _eval_active_job_id == job_id:
+            # Worker will notice cancel/purge and move on.
+            pass
+    _dequeue_job(job_id)
+    removed = _purge_run_artifacts(job_id, job)
+    with _jobs_lock:
+        _jobs.pop(job_id, None)
+    _sync_batch_progress(str(batch_id) if batch_id else None)
+    return {"ok": True, "id": job_id, "removed": removed}
+
+
+def _parse_iso(value: Any) -> datetime | None:
+    if not value or not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _sla_minutes() -> float:
+    raw = (os.getenv("QACE_SLA_MINUTES") or "30").strip()
+    try:
+        mins = float(raw)
+    except ValueError:
+        mins = 30.0
+    return max(1.0, mins)
+
+
+def _tat_seconds(created_at: Any, updated_at: Any) -> float | None:
+    start = _parse_iso(created_at)
+    end = _parse_iso(updated_at)
+    if not start or not end:
+        return None
+    secs = (end - start).total_seconds()
+    if secs < 0:
+        return None
+    return secs
+
+
+def _fmt_duration(seconds: float | None) -> str | None:
+    if seconds is None:
+        return None
+    secs = int(round(seconds))
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}h {m:02d}m"
+    if m:
+        return f"{m}m {s:02d}s"
+    return f"{s}s"
+
+
+def _mis_fmt_when(value: Any) -> str:
+    """Readable UTC timestamp for MIS exports."""
+    dt = _parse_iso(value)
+    if not dt:
+        return "" if value in (None, "") else str(value)
+    return dt.astimezone(timezone.utc).strftime("%d %b %Y %H:%M UTC")
+
+
+def _mis_outcome_label(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    known = {
+        "no_discrepancy": "No discrepancy",
+        "No discrepancy identified": "No discrepancy",
+        "discrepancy_score_impact": "Score impact",
+        "Discrepancy identified — score impact": "Score impact",
+        "discrepancy_no_score_impact": "No score impact",
+        "Discrepancy identified — no overall score impact": "No score impact",
+        "pending_review": "Pending review",
+        "Pending review": "Pending review",
+        "unable_to_evaluate": "Unable to evaluate",
+        "Unable to evaluate": "Unable to evaluate",
+        "evaluation_completed": "Evaluation completed",
+        "Evaluation completed": "Evaluation completed",
+    }
+    if text in known:
+        return known[text]
+    if "_" in text:
+        return text.replace("_", " ").strip().title()
+    return text
+
+
+def _mis_review_label(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    known = {
+        "proposed": "Proposed",
+        "confirmed": "Confirmed",
+        "corrected": "Corrected",
+        "rejected": "Rejected",
+        "pending_review": "Pending review",
+        "unable_to_evaluate": "Unable to evaluate",
+    }
+    if text in known:
+        return known[text]
+    if "_" in text:
+        return text.replace("_", " ").strip().title()
+    return text.strip().title()
+
+
+def _mis_score(value: Any) -> Any:
+    if value is None or value == "":
+        return ""
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return value
+    if abs(num - round(num)) < 1e-9:
+        return int(round(num))
+    return round(num, 1)
+
+
+def _build_mis_payload() -> dict[str, Any]:
+    """FR-12 MIS aggregates from persisted run JSON (no new scoring)."""
+    from api.reevaluation import CLASSIFICATIONS
+
+    runs = _list_runs()
+    classifications: Counter[str] = Counter()
+    categories: Counter[str] = Counter()
+    param_disc: Counter[str] = Counter()
+    job_status: Counter[str] = Counter()
+    pending = 0
+    with_disc = 0
+    proposed_adj = 0
+    confirmed_adj = 0
+    unable = 0
+    tat_secs: list[float] = []
+    score_pairs: list[dict[str, Any]] = []
+    detail_rows: list[dict[str, Any]] = []
+
+    for path in RUNS_DIR.glob("*.json"):
+        if not _is_job_run_file(path):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+
+        status = str(data.get("status") or "unknown")
+        job_status[status] += 1
+        if status != "done":
+            continue
+
+        reeval = (data.get("result") or {}).get("reevaluation") or {}
+        cls = reeval.get("classification") or "unknown"
+        classifications[cls] += 1
+        cat_label = str(
+            reeval.get("call_category_label")
+            or reeval.get("call_category")
+            or data.get("call_category")
+            or "Other"
+        )
+        categories[cat_label] += 1
+        discs = reeval.get("discrepancies") or []
+        if discs:
+            with_disc += 1
+        for d in discs:
+            param_disc[str(d.get("name") or d.get("id") or "param")] += 1
+        if reeval.get("review_status") in {"pending_review", "proposed"} and cls == "pending_review":
+            pending += 1
+        elif reeval.get("provisional") and cls in {
+            "discrepancy_score_impact",
+            "discrepancy_no_score_impact",
+            "pending_review",
+        }:
+            pending += 1
+        if cls == "unable_to_evaluate":
+            unable += 1
+        if reeval.get("score_impact") and reeval.get("proposed_revised_score") is not None:
+            proposed_adj += 1
+        if reeval.get("confirmed_score") is not None and not reeval.get("provisional"):
+            q = (reeval.get("qacc") or {}).get("overall")
+            if q is not None and abs(float(reeval["confirmed_score"]) - float(q)) >= 0.5:
+                confirmed_adj += 1
+
+        qacc = (reeval.get("qacc") or {}).get("overall")
+        ai = (reeval.get("ai") or {}).get("overall")
+        delta = None
+        if qacc is not None and ai is not None:
+            try:
+                delta = round(float(ai) - float(qacc), 1)
+            except (TypeError, ValueError):
+                delta = None
+
+        created_at = data.get("created_at")
+        updated_at = data.get("updated_at")
+        tat = _tat_seconds(created_at, updated_at)
+        if tat is not None:
+            tat_secs.append(tat)
+
+        run_id = data.get("id") or path.stem
+        call_id = reeval.get("call_id") or data.get("call_id")
+        source_name = (
+            data.get("source_name")
+            or (data.get("result") or {}).get("source_name")
+            or data.get("file")
+            or path.stem
+        )
+        cls_label = reeval.get("classification_label") or CLASSIFICATIONS.get(
+            cls, str(cls).replace("_", " ").strip().title()
+        )
+        pair = {
+            "id": run_id,
+            "call_id": call_id,
+            "source_name": source_name,
+            "officer_id": reeval.get("officer_id") or data.get("officer_id"),
+            "call_category": reeval.get("call_category") or data.get("call_category"),
+            "qacc_overall": qacc,
+            "ai_overall": ai,
+            "delta": delta,
+            "classification": cls,
+            "classification_label": cls_label,
+            "discrepancy_count": len(discs),
+            "review_status": reeval.get("review_status"),
+            "proposed_revised_score": reeval.get("proposed_revised_score"),
+            "confirmed_score": reeval.get("confirmed_score"),
+            "tat_seconds": round(tat, 1) if tat is not None else None,
+            "tat_label": _fmt_duration(tat),
+            "created_at": created_at,
+            "updated_at": updated_at,
+        }
+        if qacc is not None and ai is not None:
+            score_pairs.append(pair)
+        detail_rows.append(pair)
+
+    total = len(runs)
+    sla_mins = _sla_minutes()
+    sla_secs = sla_mins * 60.0
+    within = sum(1 for s in tat_secs if s <= sla_secs)
+    tat_count = len(tat_secs)
+    avg_tat = statistics.mean(tat_secs) if tat_secs else None
+    med_tat = statistics.median(tat_secs) if tat_secs else None
+    p90_tat = (
+        statistics.quantiles(tat_secs, n=10)[8]
+        if len(tat_secs) >= 10
+        else (sorted(tat_secs)[int(0.9 * (len(tat_secs) - 1))] if tat_secs else None)
+    )
+
+    class_breakdown = [
+        {
+            "key": k,
+            "label": CLASSIFICATIONS.get(k, k.replace("_", " ").strip().title()),
+            "count": v,
+            "pct": round(100.0 * v / total, 1) if total else 0.0,
+        }
+        for k, v in classifications.most_common()
+    ]
+    status_mix = [
+        {
+            "key": k,
+            "label": k.replace("_", " ").strip().title(),
+            "count": v,
+            "pct": round(100.0 * v / sum(job_status.values()), 1) if job_status else 0.0,
+        }
+        for k, v in job_status.most_common()
+    ]
+
+    score_pairs.sort(key=lambda r: abs(float(r["delta"] or 0)), reverse=True)
+    detail_rows.sort(key=lambda r: r.get("updated_at") or r.get("created_at") or "", reverse=True)
+
+    return {
+        "totals": {
+            "received": total,
+            "evaluated": total - unable,
+            "unable_to_evaluate": unable,
+            "with_discrepancies": with_disc,
+            "discrepancy_rate_pct": round(100.0 * with_disc / total, 1) if total else 0,
+            "pending_review": pending,
+            "proposed_adjustments": proposed_adj,
+            "confirmed_adjustments": confirmed_adj,
+        },
+        "tat": {
+            "sla_minutes": sla_mins,
+            "sample_count": tat_count,
+            "avg_seconds": round(avg_tat, 1) if avg_tat is not None else None,
+            "median_seconds": round(med_tat, 1) if med_tat is not None else None,
+            "p90_seconds": round(p90_tat, 1) if p90_tat is not None else None,
+            "avg_label": _fmt_duration(avg_tat),
+            "median_label": _fmt_duration(med_tat),
+            "p90_label": _fmt_duration(p90_tat),
+            "within_sla_count": within,
+            "within_sla_pct": round(100.0 * within / tat_count, 1) if tat_count else 0.0,
+        },
+        "status_mix": status_mix,
+        "classification_breakdown": [
+            {"label": x["label"], "count": x["count"], "pct": x["pct"], "key": x["key"]}
+            for x in class_breakdown
+        ],
+        "category_breakdown": [
+            {"label": k, "count": v} for k, v in categories.most_common()
+        ],
+        "parameter_discrepancies": [
+            {"label": k, "count": v} for k, v in param_disc.most_common(12)
+        ],
+        "score_pairs": score_pairs,
+        "detail_rows": detail_rows,
+        "recent": runs[:20],
+    }
+
+
+@app.get("/api/dashboard")
+def dashboard():
+    """FR-12 / success measures MIS for secondary evaluation."""
+    payload = _build_mis_payload()
+    # Keep response lean for UI; full rows available via MIS export.
+    return {
+        "totals": payload["totals"],
+        "tat": payload["tat"],
+        "status_mix": payload["status_mix"],
+        "classification_breakdown": payload["classification_breakdown"],
+        "category_breakdown": payload["category_breakdown"],
+        "parameter_discrepancies": payload["parameter_discrepancies"],
+        "score_pairs": payload["score_pairs"][:100],
+        "recent": payload["recent"],
+    }
+
+
+@app.get("/api/dashboard/mis-export")
+def mis_export(format: str = Query("xlsx", pattern="^(csv|xlsx)$")):
+    """FR-12 MIS export — presentable summary + call-level original vs AI deltas."""
+    payload = _build_mis_payload()
+    now = datetime.now(timezone.utc)
+    stamp = now.strftime("%Y%m%d-%H%M")
+    generated_label = now.strftime("%d %b %Y %H:%M UTC")
+    totals = payload["totals"]
+    tat = payload["tat"]
+    rows = payload["detail_rows"]
+
+    detail_headers = [
+        "Call ID",
+        "Recording",
+        "Officer",
+        "Category",
+        "QACC score",
+        "AI score",
+        "Delta (AI − QACC)",
+        "Proposed score",
+        "Confirmed score",
+        "Outcome",
+        "Review status",
+        "Discrepancies",
+        "TAT",
+        "Within SLA",
+        "Started",
+        "Updated",
+        "Run ID",
+    ]
+    sla_secs = float(tat["sla_minutes"]) * 60.0
+
+    def detail_values(r: dict[str, Any]) -> list[Any]:
+        tat_s = r.get("tat_seconds")
+        within = ""
+        if tat_s is not None:
+            within = "Yes" if float(tat_s) <= sla_secs else "No"
+        return [
+            r.get("call_id") or "",
+            r.get("source_name") or "",
+            r.get("officer_id") or "",
+            str(r.get("call_category") or "").replace("_", " ").strip().title(),
+            _mis_score(r.get("qacc_overall")),
+            _mis_score(r.get("ai_overall")),
+            _mis_score(r.get("delta")),
+            _mis_score(r.get("proposed_revised_score")),
+            _mis_score(r.get("confirmed_score")),
+            _mis_outcome_label(r.get("classification_label") or r.get("classification")),
+            _mis_review_label(r.get("review_status")),
+            r.get("discrepancy_count") if r.get("discrepancy_count") is not None else "",
+            r.get("tat_label") or "",
+            within,
+            _mis_fmt_when(r.get("created_at")),
+            _mis_fmt_when(r.get("updated_at")),
+            r.get("id") or "",
+        ]
+
+    summary_pairs = [
+        ("Export generated", generated_label),
+        ("Calls received (completed)", totals["received"]),
+        ("Successfully evaluated", totals["evaluated"]),
+        ("Unable to evaluate", totals["unable_to_evaluate"]),
+        ("With discrepancies", totals["with_discrepancies"]),
+        ("Discrepancy rate %", totals["discrepancy_rate_pct"]),
+        ("Pending review", totals["pending_review"]),
+        ("Proposed adjustments", totals["proposed_adjustments"]),
+        ("Confirmed adjustments", totals["confirmed_adjustments"]),
+        ("SLA target (minutes)", tat["sla_minutes"]),
+        ("TAT sample count", tat["sample_count"]),
+        ("Avg TAT", tat["avg_label"] or ""),
+        ("Median TAT", tat["median_label"] or ""),
+        ("P90 TAT", tat["p90_label"] or ""),
+        ("Within SLA count", tat["within_sla_count"]),
+        ("Within SLA %", tat["within_sla_pct"]),
+    ]
+
+    if format == "csv":
+        # Flat rectangular table only — mixed summary+detail column counts break CSV viewers.
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(detail_headers)
+        for r in rows:
+            writer.writerow(detail_values(r))
+        data = buf.getvalue().encode("utf-8-sig")
+        return Response(
+            content=data,
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="qace-mis-{stamp}.csv"'
+            },
+        )
+
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    wb = Workbook()
+    header_font = Font(name="Calibri", bold=True, size=11, color="FFFFFF")
+    body_font = Font(name="Calibri", size=10)
+    title_font = Font(name="Calibri", bold=True, size=14, color="003366")
+    subtitle_font = Font(name="Calibri", size=10, color="555555")
+    note_font = Font(name="Calibri", size=9, italic=True, color="666666")
+    header_fill = PatternFill("solid", fgColor="003366")
+    thin = Border(
+        left=Side(style="thin", color="D0D7DE"),
+        right=Side(style="thin", color="D0D7DE"),
+        top=Side(style="thin", color="D0D7DE"),
+        bottom=Side(style="thin", color="D0D7DE"),
+    )
+
+    def style_header_row(ws, row_idx: int = 1) -> None:
+        for cell in ws[row_idx]:
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.alignment = Alignment(vertical="center", wrap_text=True, horizontal="left")
+
+    def autosize(ws, min_width: int = 10, max_width: int = 36) -> None:
+        for col_cells in ws.columns:
+            letter = get_column_letter(col_cells[0].column)
+            widest = 0
+            for cell in col_cells:
+                val = "" if cell.value is None else str(cell.value)
+                widest = max(widest, min(max_width, len(val) + 2))
+            ws.column_dimensions[letter].width = max(min_width, widest)
+
+    ws_sum = wb.active
+    ws_sum.title = "Summary"
+    ws_sum["A1"] = "QACE MIS export"
+    ws_sum["A1"].font = title_font
+    ws_sum.merge_cells("A1:B1")
+    ws_sum["A2"] = "Bank Alfalah · Secondary re-evaluation"
+    ws_sum["A2"].font = subtitle_font
+    ws_sum.merge_cells("A2:B2")
+    ws_sum.append([])
+    ws_sum.append(["Metric", "Value"])
+    style_header_row(ws_sum, 4)
+    for metric, value in summary_pairs:
+        ws_sum.append([metric, value])
+    first_data = 5
+    last_data = 4 + len(summary_pairs)
+    for row in ws_sum.iter_rows(min_row=first_data, max_row=last_data, max_col=2):
+        row[0].font = body_font
+        row[0].alignment = Alignment(vertical="center", horizontal="left")
+        row[0].border = thin
+        row[1].font = body_font
+        row[1].alignment = Alignment(vertical="center", horizontal="right")
+        row[1].border = thin
+    note_row = last_data + 2
+    ws_sum.cell(
+        note_row,
+        1,
+        "Note: TAT covers intake start through last update (includes QACE review wait). "
+        "Open the Call detail sheet for per-call scores.",
+    ).font = note_font
+    ws_sum.merge_cells(start_row=note_row, start_column=1, end_row=note_row, end_column=2)
+    ws_sum.column_dimensions["A"].width = 34
+    ws_sum.column_dimensions["B"].width = 28
+    ws_sum.row_dimensions[1].height = 22
+    ws_sum.row_dimensions[4].height = 20
+
+    ws_calls = wb.create_sheet("Call detail")
+    ws_calls.append(detail_headers)
+    style_header_row(ws_calls)
+    ws_calls.row_dimensions[1].height = 22
+    ws_calls.freeze_panes = "A2"
+    for r in rows:
+        ws_calls.append(detail_values(r))
+    score_cols = {5, 6, 7, 8, 9, 12}  # 1-based: scores + discrepancies
+    for row in ws_calls.iter_rows(min_row=2, max_col=len(detail_headers)):
+        for cell in row:
+            cell.font = body_font
+            cell.border = thin
+            if cell.column in score_cols:
+                cell.alignment = Alignment(vertical="center", horizontal="right")
+            else:
+                cell.alignment = Alignment(vertical="center", horizontal="left")
+    if rows:
+        last = 1 + len(rows)
+        ws_calls.auto_filter.ref = f"A1:{get_column_letter(len(detail_headers))}{last}"
+    else:
+        ws_calls.auto_filter.ref = f"A1:{get_column_letter(len(detail_headers))}1"
+    autosize(ws_calls, min_width=10, max_width=34)
+    ws_calls.column_dimensions["J"].width = 20
+    ws_calls.column_dimensions["K"].width = 16
+
+    ws_out = wb.create_sheet("Outcomes")
+    ws_out.append(["Outcome", "Count", "%"])
+    style_header_row(ws_out)
+    for item in payload["classification_breakdown"]:
+        ws_out.append([_mis_outcome_label(item["label"]), item["count"], item["pct"]])
+    for row in ws_out.iter_rows(min_row=2, max_col=3):
+        for i, cell in enumerate(row):
+            cell.font = body_font
+            cell.border = thin
+            cell.alignment = Alignment(
+                vertical="center",
+                horizontal="left" if i == 0 else "right",
+            )
+    autosize(ws_out, min_width=12, max_width=28)
+
+    ws_jobs = wb.create_sheet("Job status")
+    ws_jobs.append(["Job status", "Count", "%"])
+    style_header_row(ws_jobs)
+    for item in payload["status_mix"]:
+        ws_jobs.append([item["label"], item["count"], item["pct"]])
+    for row in ws_jobs.iter_rows(min_row=2, max_col=3):
+        for i, cell in enumerate(row):
+            cell.font = body_font
+            cell.border = thin
+            cell.alignment = Alignment(
+                vertical="center",
+                horizontal="left" if i == 0 else "right",
+            )
+    autosize(ws_jobs, min_width=12, max_width=28)
+
+    bio = io.BytesIO()
+    wb.save(bio)
+    return Response(
+        content=bio.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="qace-mis-{stamp}.xlsx"'
+        },
+    )
+
+
+@app.get("/api/runs/{job_id}/export")
+def export_run(job_id: str):
+    """FR-10 payload for sharing with QACC."""
+    job = _load_job(job_id)
+    if not job or job.get("status") != "done":
+        raise HTTPException(404, "Run not found")
+    reeval = (job.get("result") or {}).get("reevaluation") or {}
+    return {
+        "call_reference": reeval.get("call_id") or job.get("call_id"),
+        "officer_identifier": reeval.get("officer_id") or job.get("officer_id"),
+        "call_category": reeval.get("call_category"),
+        "original_qacc_score": (reeval.get("qacc") or {}).get("overall"),
+        "ai_generated_score": (reeval.get("ai") or {}).get("overall"),
+        "proposed_revised_score": reeval.get("proposed_revised_score"),
+        "confirmed_score": reeval.get("confirmed_score"),
+        "provisional": reeval.get("provisional", True),
+        "review_status": reeval.get("review_status"),
+        "classification": reeval.get("classification"),
+        "discrepancies": reeval.get("discrepancies") or [],
+        "criteria_version": reeval.get("criteria_version"),
+        "processed_at": job.get("updated_at") or job.get("created_at"),
+    }

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 592 597"><title>Bank Alfalah</title><defs>
+		<clipPath clipPathUnits="userSpaceOnUse" id="cp1">
+			<path d="m0 595.7l284.88-588.13c4.36-9.06 16.84-10.24 22.8-2.1l274.72 372.6c66.53 90.23 2.22 217.84-109.85 217.98-44.61 0.07-86.4-21.59-112.02-58.08l-47.72-67.95c-16.26-23.06-47.47-29.86-71.83-15.57z"/>
+		</clipPath>
+		<linearGradient id="g1" x2="1" gradientUnits="userSpaceOnUse" gradientTransform="matrix(-137.477,48.808,-48.928,-137.813,413.256,291.781)">
+			<stop offset="0" stop-color="#ee2722"/>
+			<stop offset="1" stop-color="#9c1815"/>
+		</linearGradient>
+		<clipPath clipPathUnits="userSpaceOnUse" id="cp2">
+			<path d="m582.44 378.07l-274.76-372.6c-5.96-8.14-18.44-6.96-22.8 2.1l-284.88 588.13 354.73-208.09c24.36-14.27 60.07-7.48 76.32 15.59l47.72 67.89c25.66 36.5 66.36 58.17 110.98 58.12h0.08q-0.01 0 0.04 0c26.34-44.38 28.02-103.04-7.43-151.14z"/>
+		</clipPath>
+		<linearGradient id="g2" x2="1" gradientUnits="userSpaceOnUse" gradientTransform="matrix(439.979,224.18,-293.863,576.739,152.177,298.979)">
+			<stop offset="0" stop-color="#9c1815"/>
+			<stop offset=".4" stop-color="#ee2722"/>
+			<stop offset="1" stop-color="#ee2722"/>
+		</linearGradient>
+	</defs><g clip-path="url(#cp1)">
+			<path fill="url(#g1)" d="m0 595.7l284.9-588.1c4.3-9.1 16.8-10.3 22.8-2.1l274.7 372.6c66.5 90.2 2.2 217.8-109.8 218-44.7 0-86.4-21.6-112.1-58.1l-47.7-68c-16.2-23-47.5-29.8-71.8-15.6z"/>
+		</g>
+		<g clip-path="url(#cp2)">
+			<path fill="url(#g2)" d="m582.4 378.1l-274.7-372.6c-6-8.2-18.5-7-22.8 2.1l-284.9 588.1 354.7-208.1c24.4-14.3 60.1-7.5 76.4 15.6l47.7 67.9c25.6 36.5 66.3 58.2 110.9 58.1h0.1q0 0 0.1 0c26.3-44.4 28-103-7.5-151.1z"/>
+		</g></svg>

@@ -2,17 +2,15 @@
 
 Stages on your machine:
 
-1. **Cleanup** (optional only) — A/B / listening → `cleaned/`; **not** on the default STT path (raw audio wins for Whisper)
-2. **Transcript** — Whisper `large-v3` (L/R channels) **or** MOSS-Transcribe-Diarize (full-mix diarize)
-3. **Scrub** (optional) — rule-based text hygiene on STT JSON (no LLM)
-4. **LLM** — dialogue correction + digit recovery → `llm_output/` (OpenRouter or Ollama)
+1. **Transcript** — Whisper `large-v3` (L/R channels) **or** MOSS-Transcribe-Diarize (full-mix diarize)
+2. **Scrub** (optional) — rule-based text hygiene on STT JSON (no LLM)
+3. **LLM** — dialogue correction + digit recovery → `llm_output/` (OpenRouter or Ollama)
 
 ### Layout (keep this hierarchy)
 
 ```
 QOC/
   input/                 ← drop recordings
-  cleaned/               ← optional cleanup WAVs
   stt_output/            ← Whisper STT
   stt_moss/              ← MOSS STT (does not overwrite Whisper)
   stt_wav2vec2/          ← wav2vec2 Urdu STT
@@ -30,7 +28,10 @@ QOC/
 
 ## Web UI (React)
 
-Upload a call, choose STT + LLM, get English bullet points of what was discussed.
+Upload a call, choose STT + LLM. After correction, the UI shows a full QA report
+(summary, satisfaction, product/nature, key moments, autoscore/coaching, tone,
+verification, handling metrics) plus a QA oversight dashboard. **STT code paths are
+unchanged** — analysis runs only on corrected dialogue + turn timestamps.
 
 ```powershell
 # Terminal 1 — API (from repo root, venv on)
@@ -40,11 +41,19 @@ uvicorn api.main:app --reload --port 8000
 
 # Terminal 2 — frontend
 cd frontend
-npm install
-npm run dev
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+npm.cmd install
+npm.cmd run dev
 ```
 
-Open http://localhost:5173 — Vite proxies `/api` to port 8000.
+If you already installed once, pull the new chart dependency:
+
+```powershell
+cd frontend
+npm.cmd install recharts
+```
+
+Open http://localhost:5173 — Vite proxies `/api` to port 8000. Insights tab uses LiveKit-style KPI tiles + charts; Analyze is a session console with header/footer chrome.
 
 ## Setup
 
@@ -79,7 +88,7 @@ python transcribe.py --engine gemma --transcript --force
 # 2) LLM only — reads current engine's STT JSON → llm_output/transcripts/
 python transcribe.py --llm --force
 
-# Full default pipeline (STT + LLM; cleanup off via .env)
+# Full default pipeline (STT + LLM)
 python transcribe.py --force
 
 # STT then LLM in one go
@@ -90,22 +99,13 @@ python transcribe.py --scrub
 
 # Rebuild .txt / turns from existing JSON (after code/heuristic changes; no Whisper)
 python transcribe.py --reformat --force
-
-# Optional audio cleanup only (does not change default STT)
-python transcribe.py --cleanup --force
 ```
 
 ### Useful overrides
 
 ```powershell
-# Force STT from cleaned/ WAVs (usually worse — A/B only)
-python transcribe.py --transcript --from-cleaned --force
-
-# Explicit raw STT
-python transcribe.py --transcript --no-from-cleaned --force
-
 # LLM model override
-python transcribe.py --llm --force --llm-model "qwen3:30b-a3b-instruct-2507-q4_K_M"
+python transcribe.py --llm --force --llm-model "qwen3.8:27b-iq4xs"
 
 # Wav2Vec2 → stt_wav2vec2/transcripts/
 python transcribe.py --engine wav2vec2 --transcript --force
@@ -116,13 +116,11 @@ python transcribe.py --engine gemma --transcript --force
 
 | Flag | Meaning |
 |------|---------|
-| *(none)* | Defaults from `.env`: transcript on, `LLM_ENABLED`, cleanup off |
+| *(none)* | Defaults from `.env`: transcript on, `LLM_ENABLED` |
 | `--transcript` | Whisper/wav2vec2/moss/gemma STT → engine folder (`stt_output/`, `stt_gemma/`, …) |
 | `--llm` | Correct STT JSON → `llm_output/transcripts/` |
 | `--scrub` | Rule-based ASR text hygiene on STT JSON |
 | `--reformat` | Rebuild turns/`.txt` from STT JSON (no ASR / LLM) |
-| `--cleanup` / `--enhance` | Optional denoise → `cleaned/` |
-| `--from-cleaned` / `--no-from-cleaned` | STT source (default: raw `input/`) |
 | `--force` | Redo even if outputs exist |
 | `--llm-model` | Override `LLM_MODEL` |
 | `--swap-channels` | Swap L/R if layout is reversed |
@@ -133,14 +131,16 @@ python transcribe.py --engine gemma --transcript --force
 
 ```env
 LLM_BACKEND=ollama
-LLM_MODEL=qwen3:30b-a3b-instruct-2507-q4_K_M
+LLM_MODEL=qwen3.8:27b-iq4xs
 OLLAMA_HOST=http://127.0.0.1:11434
 LLM_STRUCTURED_RECOVERY=true
 ```
 
 ```powershell
-# Install from https://ollama.com if needed, then:
-ollama pull qwen3:30b-a3b-instruct-2507-q4_K_M
+# Install from https://ollama.com if needed, then Unsloth UD-IQ4_XS (~14 GB):
+ollama pull hf.co/unsloth/Qwen3.8-27B-GGUF:UD-IQ4_XS
+ollama cp hf.co/unsloth/Qwen3.8-27B-GGUF:UD-IQ4_XS qwen3.8:27b-iq4xs
+# optional faster fallback: ollama pull qwen3:30b-a3b-instruct-2507-q4_K_M
 python transcribe.py --llm --force
 ```
 
@@ -160,33 +160,12 @@ LLM_API_KEY=sk-or-v1-...
 LLM_MODEL=qwen/qwen3-30b-a3b-instruct-2507
 ```
 
-## Audio cleanup (optional)
-
-Kept for listening / A/B. **Leave off for STT** (`ENHANCE=false`, `STT_FROM_CLEANED=false`).
-
-```powershell
-python transcribe.py --cleanup --force
-python transcribe.py --cleanup --cleanup-target both --force
-python transcribe.py --cleanup --cleanup-method deepfilter --df-atten-lim 12 --force
-```
-
-| `.env` | Meaning |
-|--------|---------|
-| `ENHANCE=true` | Include cleanup in default full pipeline (leave `false`) |
-| `STT_FROM_CLEANED=true` | STT reads `cleaned/` (leave `false`) |
-| `CLEANUP_METHOD` | `call` \| `light` \| `deepfilter` |
-| `CLEANUP_TARGET` | `customer` \| `agent` \| `both` |
-
 ## Outputs
 
 ```
 input/                       ← drop stereo recordings here
-cleaned/                     ← optional cleanup WAVs only
-  <name>_agent.wav
-  <name>_customer.wav
-  <name>_stereo.wav
 
-stt_output/                  ← Whisper large-v3 (raw input/ by default)
+stt_output/                  ← Whisper large-v3 (raw input/)
   transcripts/<name>.txt
   transcripts/<name>.json
   summary.xlsx
@@ -204,7 +183,7 @@ llm_output/                  ← dialogue LLM + digit recovery
   transcripts/<name>.json
 ```
 
-Overrides: `OUTPUT_DIR_STT`, `OUTPUT_DIR_CLEANUP`, `OUTPUT_DIR_LLM`, `OUTPUT_DIR_WHISPER_URDU`, `OUTPUT_DIR_WAV2VEC2`, `OUTPUT_DIR_GEMMA`.
+Overrides: `OUTPUT_DIR_STT`, `OUTPUT_DIR_LLM`, `OUTPUT_DIR_WHISPER_URDU`, `OUTPUT_DIR_WAV2VEC2`, `OUTPUT_DIR_GEMMA`.
 
 ## MOSS-Transcribe-Diarize (local)
 
@@ -270,7 +249,6 @@ Outputs → `stt_gemma/transcripts/`. Audio clips are capped at ~28 s (Gemma lim
 ## Quality notes
 
 - Rough field accuracy on reviewed QOC calls: **~65–70 / 100** overall (Agent clearer; Customer phone + overlap weaker). Not formal WER.
-- Prefer raw audio for Whisper; cleanup previously hurt A/B
 - Long hold silence correctly yields no turns
 - Fast overlapping speech after hold is the hardest case — `ASR_MAX_WORDS_PER_SEC` avoids crushing long answers into 1s crumbs; keep `WHISPER_MAX_SPEECH_S=6` (raising it fragmented turns)
 - LLM must not invent CNIC/amounts; always spot-check digits

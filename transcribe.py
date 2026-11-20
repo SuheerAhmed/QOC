@@ -1,4 +1,4 @@
-"""Urdu call pipeline: cleanup → transcript → local LLM correction.
+"""Urdu call pipeline: transcript → local LLM correction.
 
 Drop recordings into ./input and run:
   python transcribe.py              # full pipeline (stages from .env / defaults)
@@ -7,8 +7,6 @@ Drop recordings into ./input and run:
   python transcribe.py --engine moss --transcript   # MOSS diarize → ./stt_moss/
   python transcribe.py --engine gemma --transcript  # Gemma 4 E2B-IT → ./stt_gemma/
   python transcribe.py --llm        # correct existing transcripts only
-  python transcribe.py --cleanup    # audio cleanup only → ./cleaned/
-  python transcribe.py --enhance    # alias for --cleanup
   python transcribe.py --scrub      # rule-based text hygiene on existing STT JSON
   python transcribe.py --transcript --llm
   python transcribe.py --watch
@@ -18,8 +16,7 @@ MOSS: full-mix diarize (S01→Agent, S02→Customer). Code: third_party/; weight
 Settings: ./.env
 
 Outputs:
-  cleaned/<name>_{agent,customer,stereo}.wav   ← cleanup review folder (project root)
-  stt_output/transcripts/<name>.txt / .json     ← Whisper large-v3 (raw input/ by default)
+  stt_output/transcripts/<name>.txt / .json     ← Whisper large-v3 (raw input/)
   stt_moss/transcripts/<name>.txt / .json       ← MOSS-Transcribe-Diarize
   stt_wav2vec2/transcripts/<name>.txt / .json   ← wav2vec2 Urdu
   stt_gemma/transcripts/<name>.txt / .json      ← Gemma 4 E2B-IT (local audio ASR)
@@ -72,31 +69,22 @@ import imageio_ffmpeg
 import librosa
 import numpy as np
 import pandas as pd
-import soundfile as sf
 import torch
 from tqdm import tqdm
 from transformers import Wav2Vec2ForCTC, Wav2Vec2Processor
 
 WHISPER_MODEL = _env("WHISPER_MODEL", "large-v3")
 WAV2VEC2_MODEL = _env("WAV2VEC2_MODEL", "kingabzpro/wav2vec2-large-xls-r-300m-Urdu")
-DF_MODEL = _env("DF_MODEL", "DeepFilterNet3")
-# Cleanup off by default (DeepFilterNet hurt A/B). Light method is safer when enabled.
-ENHANCE_DEFAULT = _env_bool("ENHANCE", False) or _env_bool("CLEANUP", False)
-CLEANUP_METHOD = _env("CLEANUP_METHOD", "call")  # call | light | deepfilter
-CLEANUP_TARGET = _env("CLEANUP_TARGET", "customer")  # customer | agent | both
 LLM_ENABLED_DEFAULT = _env_bool("LLM_ENABLED", True)
 LLM_BACKEND = _env("LLM_BACKEND", "ollama")  # ollama | openrouter | openai
-# ollama: qwen3:30b-a3b-instruct-2507-q4_K_M  |  openrouter: qwen/qwen3-30b-a3b-instruct-2507
+# ollama: qwen3.8:27b-iq4xs  |  openrouter: qwen/qwen3.8-27b
 LLM_MODEL = _env(
     "LLM_MODEL",
-    "qwen/qwen3-30b-a3b-instruct-2507"
+    "qwen/qwen3.8-27b"
     if LLM_BACKEND == "openrouter"
-    else "qwen3:30b-a3b-instruct-2507-q4_K_M",
+    else "qwen3.8:27b-iq4xs",
 )
 OLLAMA_HOST = _env("OLLAMA_HOST", "http://127.0.0.1:11434")
-# Optional gentler denoise for deepfilter: e.g. 6–12 (None = full DF strength)
-_DF_ATTEN = os.getenv("DF_ATTEN_LIM_DB", "").strip()
-DF_ATTEN_LIM_DB: float | None = float(_DF_ATTEN) if _DF_ATTEN else None
 SR = _env_int("SAMPLE_RATE", 16000)
 MAX_SEG_S = _env_float("MAX_SEG_S", 20.0)  # Whisper hard limit is 30 s
 BATCH_SIZE_DEFAULT = _env_int("BATCH_SIZE", 16)
@@ -118,10 +106,13 @@ WHISPER_RETRY_PROMPT = _env(
     "پاکستانی کال سینٹر اردو۔ BISP، CNIC، شناختی کارڈ، قسط، ریٹیلر۔",
 )
 # Silero VAD: split long speech; threshold below 0.5 so quiet phone audio is not dropped
-WHISPER_MAX_SPEECH_S = _env_float("WHISPER_MAX_SPEECH_S", 6.0)
+# 10s default keeps CNIC/name dictation in fewer chunks than the old 6s split.
+WHISPER_MAX_SPEECH_S = _env_float("WHISPER_MAX_SPEECH_S", 10.0)
 WHISPER_MIN_SILENCE_MS = _env_int("WHISPER_MIN_SILENCE_MS", 250)
 WHISPER_SPEECH_PAD_MS = _env_int("WHISPER_SPEECH_PAD_MS", 200)
 WHISPER_VAD_THRESHOLD = _env_float("WHISPER_VAD_THRESHOLD", 0.35)
+# Same-speaker digit runs (CNIC/phone) may pause longer than narrative merges.
+DIGIT_MERGE_GAP_S = _env_float("DIGIT_MERGE_GAP_S", 1.75)
 # Merge same-speaker ASR segments only across short gaps (and never across the other speaker)
 TURN_MERGE_GAP_S = _env_float("TURN_MERGE_GAP_S", 0.45)
 # If Whisper assigns a huge end time to little text, clamp duration (words/sec heuristic)
@@ -138,14 +129,10 @@ INPUT_DIR = Path(_env("INPUT_DIR", str(ROOT / "input")))
 # Base output root; each ASR engine gets its own subfolder so runs never overwrite.
 OUTPUT_ROOT = Path(_env("OUTPUT_DIR", str(ROOT / "output")))
 KEYWORDS_FILE = Path(_env("KEYWORDS_FILE", str(ROOT / "keywords.txt")))
-# Prefer cleaned WAVs for STT (Agent/Customer monos under cleaned/)
-STT_FROM_CLEANED = _env_bool("STT_FROM_CLEANED", False)
 
 # Set by configure_output_dirs(engine) before any stage runs.
 OUT_DIR: Path = ROOT / "stt_output"
 TXT_DIR: Path = OUT_DIR / "transcripts"
-# Review folder at project root (not under output/) — see audio_cleanup.py
-CLEANUP_DIR: Path = Path(_env("OUTPUT_DIR_CLEANUP", str(ROOT / "cleaned")))
 # Dialogue LLM output at project root (separate from STT)
 LLM_DIR: Path = Path(_env("OUTPUT_DIR_LLM", str(ROOT / "llm_output")))
 LLM_TXT_DIR: Path = LLM_DIR / "transcripts"
@@ -158,17 +145,16 @@ def _is_urdu_ct2_whisper(model_id: str | None) -> bool:
 
 
 def configure_output_dirs(engine: str, whisper_model: str | None = None) -> None:
-    """Point OUT_DIR / TXT_DIR at STT / engine folders; cleanup + LLM stay at repo root.
+    """Point OUT_DIR / TXT_DIR at STT / engine folders; LLM stays at repo root.
 
     Whisper stock (large-v3) → stt_output/ at project root (or OUTPUT_DIR_STT / OUTPUT_DIR_WHISPER)
     Whisper Urdu CT2 → output/whisper-urdu-ct2 (or OUTPUT_DIR_WHISPER_URDU)
     wav2vec2 → stt_wav2vec2/ at project root (or OUTPUT_DIR_WAV2VEC2)
     gemma → stt_gemma/ at project root (or OUTPUT_DIR_GEMMA)
     moss → stt_moss/ at project root (or OUTPUT_DIR_MOSS)
-    Audio cleanup → cleaned/ (or OUTPUT_DIR_CLEANUP)
     LLM correction → llm_output/ (or OUTPUT_DIR_LLM)
     """
-    global OUT_DIR, TXT_DIR, CLEANUP_DIR, LLM_DIR, LLM_TXT_DIR
+    global OUT_DIR, TXT_DIR, LLM_DIR, LLM_TXT_DIR
     engine = (engine or "whisper").strip().lower()
     label = engine
     if engine == "moss":
@@ -187,19 +173,16 @@ def configure_output_dirs(engine: str, whisper_model: str | None = None) -> None
         OUT_DIR = Path(_env("OUTPUT_DIR_WHISPER_URDU", str(default)))
         label = "whisper-urdu-ct2"
     else:
-        # Stock Whisper → project-root stt_output (easy to find next to cleaned/)
+        # Stock Whisper → project-root stt_output/
         default = ROOT / "stt_output"
         OUT_DIR = Path(_env("OUTPUT_DIR_STT", _env("OUTPUT_DIR_WHISPER", str(default))))
         label = "whisper-large-v3"
     TXT_DIR = OUT_DIR / "transcripts"
-    CLEANUP_DIR = Path(_env("OUTPUT_DIR_CLEANUP", str(ROOT / "cleaned")))
     LLM_DIR = Path(_env("OUTPUT_DIR_LLM", str(ROOT / "llm_output")))
     LLM_TXT_DIR = LLM_DIR / "transcripts"
     TXT_DIR.mkdir(parents=True, exist_ok=True)
-    CLEANUP_DIR.mkdir(parents=True, exist_ok=True)
     LLM_TXT_DIR.mkdir(parents=True, exist_ok=True)
     print(f"STT output [{label}]: {OUT_DIR}")
-    print(f"Audio cleanup: {CLEANUP_DIR}")
     print(f"LLM output: {LLM_DIR}")
 
 # Optional: pin HF / torch caches (leave unset to use the user default cache)
@@ -247,69 +230,6 @@ def load_audio(path: Path, channels: int) -> np.ndarray:
     if n_out == 2:
         return audio.reshape(-1, 2)
     return audio
-
-
-from audio_cleanup import (  # noqa: E402  — after dotenv / env helpers
-    cleanup_and_cache,
-    make_cleaner,
-    write_stereo_mix,
-)
-
-
-def pending_cleanup_files(force: bool) -> list[Path]:
-    """Files that still need cleanup WAVs (or all if force)."""
-    settled = time.time() - 15
-    files = sorted(
-        p for p in INPUT_DIR.rglob("*")
-        if p.suffix.lower() in AUDIO_EXTS and p.stat().st_mtime < settled
-    )
-    if force:
-        return files
-    return [
-        p for p in files
-        if not (CLEANUP_DIR / f"{p.stem}_{SPEAKER_RIGHT.lower()}.wav").exists()
-        and not (CLEANUP_DIR / f"{p.stem}_{SPEAKER_LEFT.lower()}.wav").exists()
-    ]
-
-
-def cleanup_file_only(path: Path, cleaner, swap_channels: bool, force: bool, target: str) -> list[Path]:
-    """Run audio cleanup per channel; write WAVs only (no STT). Returns written paths."""
-    n_ch = probe_channels(path)
-    audio = load_audio(path, n_ch)
-    if audio.ndim == 2 and audio.shape[1] >= 2:
-        left, right = audio[:, 0], audio[:, 1]
-        if swap_channels:
-            left, right = right, left
-        chans = {SPEAKER_LEFT: left, SPEAKER_RIGHT: right}
-    else:
-        tqdm.write(f"[warn] {path.name}: mono — writing single Agent channel")
-        mono = audio if audio.ndim == 1 else audio[:, 0]
-        chans = {SPEAKER_LEFT: mono}
-
-    cleaned = cleanup_and_cache(
-        path, chans, cleaner, CLEANUP_DIR, force=force, target=target, write_pass_through=True
-    )
-    written = [CLEANUP_DIR / f"{path.stem}_{label.lower()}.wav" for label in cleaned]
-    stereo = write_stereo_mix(CLEANUP_DIR, path.stem, cleaned, SPEAKER_LEFT, SPEAKER_RIGHT)
-    if stereo is not None:
-        written.append(stereo)
-    return written
-
-
-def run_cleanup_only(args) -> int:
-    method = getattr(args, "cleanup_method", None) or CLEANUP_METHOD
-    target = getattr(args, "cleanup_target", None) or CLEANUP_TARGET
-    cleaner = make_cleaner(method=method, df_model=args.df_model, df_atten_lim=args.df_atten_lim)
-    files = pending_cleanup_files(args.force)
-    for path in tqdm(files, desc="Cleanup", unit="file"):
-        try:
-            written = cleanup_file_only(
-                path, cleaner, args.swap_channels, force=args.force, target=target
-            )
-            tqdm.write(f"[ok] {path.name} -> " + ", ".join(p.name for p in written))
-        except Exception as exc:
-            tqdm.write(f"[error] {path.name}: {exc}")
-    return len(files)
 
 
 def segment(audio: np.ndarray, top_db: float) -> list[tuple[int, int]]:
@@ -632,14 +552,15 @@ class WhisperTranscriber:
             "compression_ratio": round(max(compression), 4),
         }
 
-    def transcribe_audio(self, audio: np.ndarray, speaker: str) -> list[dict]:
-        """Decode one complete channel with native original-timeline timestamps.
-
-        Left is Agent and right is Customer. Do not use BatchedInferencePipeline
-        here: it reduced text quality. WhisperModel restores VAD timestamps to
-        the original timeline internally; do not apply a second remapping.
-        """
-        audio = np.asarray(audio, dtype=np.float32)
+    def _decode_channel(
+        self,
+        audio: np.ndarray,
+        speaker: str,
+        *,
+        max_speech_s: float,
+        time_offset: float = 0.0,
+    ) -> list[dict]:
+        """Run Whisper+VAD on a mono buffer; shift timestamps by time_offset."""
         is_customer = speaker == SPEAKER_RIGHT
         prompt = None if is_customer else self.initial_prompt
         segments_iter, _ = self.model.transcribe(
@@ -651,9 +572,6 @@ class WhisperTranscriber:
             temperature=0.0,
             condition_on_previous_text=False,
             initial_prompt=prompt,
-            # Word timestamps in this faster-whisper build remain on the
-            # compressed VAD timeline (e.g. an Agent question at 00:12 starts
-            # at 00:03). Segment timestamps are restored correctly.
             word_timestamps=False,
             without_timestamps=False,
             vad_filter=True,
@@ -662,25 +580,128 @@ class WhisperTranscriber:
                 "min_silence_duration_ms": WHISPER_MIN_SILENCE_MS,
                 "speech_pad_ms": WHISPER_SPEECH_PAD_MS,
                 "min_speech_duration_ms": 180,
-                "max_speech_duration_s": WHISPER_MAX_SPEECH_S,
+                "max_speech_duration_s": max_speech_s,
             },
             no_repeat_ngram_size=4,
         )
-        segments: list[dict] = []
-        dropped_echo = 0
+        out: list[dict] = []
         for seg in segments_iter:
             if not (seg.text or "").strip():
                 continue
             item = self._segment_dict(seg, speaker)
             if is_junk_segment(item, prompt=self.initial_prompt):
-                dropped_echo += 1
                 continue
-            segments.append(item)
-        if dropped_echo:
-            tqdm.write(f"[filter] {speaker}: dropped {dropped_echo} prompt-echo/hallucination segment(s)")
+            if time_offset:
+                item["start"] = round(float(item["start"]) + time_offset, 2)
+                item["end"] = round(float(item["end"]) + time_offset, 2)
+            out.append(item)
+        return out
+
+    def _resplit_overlong_segments(
+        self, audio: np.ndarray, segments: list[dict], speaker: str
+    ) -> list[dict]:
+        """Re-decode spans that somehow exceeded max_speech (garbled openings).
+
+        faster-whisper occasionally emits one 20–40s segment with mashed text
+        (greeting + later questions). Re-running that window with a tighter
+        VAD ceiling yields shorter, cleaner pieces without bank-specific rules.
+        """
+        limit = float(WHISPER_MAX_SPEECH_S) * 1.05
+        tight = min(6.0, max(4.0, float(WHISPER_MAX_SPEECH_S) * 0.6))
+        if tight >= float(WHISPER_MAX_SPEECH_S):
+            return segments
+        out: list[dict] = []
+        resplit = 0
+        for seg in segments:
+            dur = float(seg["end"]) - float(seg["start"])
+            if dur <= limit:
+                out.append(seg)
+                continue
+            pad = int(0.08 * SR)
+            i0 = max(0, int(float(seg["start"]) * SR) - pad)
+            i1 = min(len(audio), int(float(seg["end"]) * SR) + pad)
+            if i1 - i0 < int(0.4 * SR):
+                out.append(seg)
+                continue
+            offset = i0 / float(SR)
+            local = audio[i0:i1]
+            pieces = self._decode_channel(
+                local, speaker, max_speech_s=tight, time_offset=offset
+            )
+
+            def _in_window(p: dict) -> bool:
+                return (
+                    float(p["end"]) > float(seg["start"]) - 0.2
+                    and float(p["start"]) < float(seg["end"]) + 0.2
+                    and bool((p.get("text") or "").strip())
+                )
+
+            usable = [p for p in pieces if _in_window(p)]
+
+            # If VAD still returns one mashed blob, chop by channel energy then
+            # by fixed windows so openings cannot stay as a 30s wall of text.
+            if len(usable) < 2:
+                forced: list[dict] = []
+                spans = channel_speech_spans(local, SR)
+                if len(spans) < 2:
+                    # Continuous bleed / weak VAD: forced equal windows
+                    t = 0.0
+                    local_dur = len(local) / float(SR)
+                    while t < local_dur - 0.25:
+                        spans.append((t, min(t + tight, local_dur)))
+                        t += tight
+                for t0, t1 in spans:
+                    if t1 - t0 < 0.25:
+                        continue
+                    s0 = max(0, int(t0 * SR))
+                    s1 = min(len(local), int(t1 * SR))
+                    if s1 - s0 < int(0.25 * SR):
+                        continue
+                    forced.extend(
+                        self._decode_channel(
+                            local[s0:s1],
+                            speaker,
+                            max_speech_s=min(tight, max(3.0, t1 - t0 + 0.5)),
+                            time_offset=offset + t0,
+                        )
+                    )
+                usable = [p for p in forced if _in_window(p)]
+
+            if len(usable) >= 2:
+                for p in usable:
+                    p["resplit"] = True
+                out.extend(usable)
+                resplit += 1
+                tqdm.write(
+                    f"[resplit] {speaker}: {dur:.1f}s blob → {len(usable)} piece(s) "
+                    f"(tight max_speech={tight:.1f}s)"
+                )
+            else:
+                out.append(seg)
+        if resplit:
+            out.sort(key=lambda s: (float(s["start"]), float(s["end"])))
+        return out
+
+    def transcribe_audio(self, audio: np.ndarray, speaker: str) -> list[dict]:
+        """Decode one complete channel with native original-timeline timestamps.
+
+        Left is Agent and right is Customer. Do not use BatchedInferencePipeline
+        here: it reduced text quality. WhisperModel restores VAD timestamps to
+        the original timeline internally; do not apply a second remapping.
+        """
+        audio = np.asarray(audio, dtype=np.float32)
+        is_customer = speaker == SPEAKER_RIGHT
+        segments = self._decode_channel(
+            audio, speaker, max_speech_s=float(WHISPER_MAX_SPEECH_S)
+        )
+        before = len(segments)
+        segments = self._resplit_overlong_segments(audio, segments, speaker)
         if is_customer and WHISPER_RETRY_ALTERNATIVES > 0:
             self._add_customer_alternatives(audio, segments)
-        tqdm.write(f"[stt] {speaker}: {len(segments)} original-timeline segment(s)")
+        tqdm.write(
+            f"[stt] {speaker}: {len(segments)} original-timeline segment(s)"
+            + (f" (after resplit from {before})" if len(segments) != before else "")
+        )
         return segments
 
 
@@ -973,11 +994,11 @@ def _utterance_kind(text: str) -> str:
     words = _word_count(text)
     digit_chars = len(_DIGIT_CHAR_RE.findall(text))
     spoken = len(_SPOKEN_DIGIT_RE.findall(text))
-    # Pure / mostly numeric (e.g. 520198 or 3-5-2-0-1)
+    # Pure / mostly numeric (e.g. 520198, 536, or 3-5-2-0-1)
     compact = re.sub(r"[\s\-–—./]", "", text)
-    if compact and _DIGIT_CHAR_RE.fullmatch(compact) and digit_chars >= 4:
+    if compact and digit_chars == len(compact) and digit_chars >= 3:
         return "digit"
-    if digit_chars >= 5 and digit_chars >= max(3, int(0.4 * max(len(compact), 1))):
+    if digit_chars >= 4 and digit_chars >= max(3, int(0.4 * max(len(compact), 1))):
         return "digit"
     if spoken >= 2 and words <= 12:
         return "digit"
@@ -1014,10 +1035,12 @@ def merge_turns(segments: list[dict], max_gap: float | None = None) -> list[dict
         # Allow short+short merge (جی جی); never narr+digit or digit+narr
         if prev_kind == "short" and kind == "short":
             kinds_ok = True
+        # Digit dictation often has longer pauses between chunks
+        allowed_gap = DIGIT_MERGE_GAP_S if (kind == "digit" and prev_kind == "digit") else gap
         can_merge = (
             turns
             and turns[-1]["speaker"] == s["speaker"]
-            and float(s["start"]) - float(turns[-1]["end"]) <= gap
+            and float(s["start"]) - float(turns[-1]["end"]) <= allowed_gap
             and kinds_ok
             and not _other_speaker_in_span(
                 segments, s["speaker"], float(turns[-1]["end"]), float(s["start"])
@@ -1191,6 +1214,47 @@ def split_dictation_turns(turns: list[dict]) -> list[dict]:
     return out
 
 
+def coalesce_digit_spans(turns: list[dict]) -> list[dict]:
+    """Merge consecutive same-speaker digit turns after reconstruction/split.
+
+    Whisper often emits CNIC/phone as many short clips; a wider gap keeps them
+    as one field for the LLM digit-recovery pass.
+    """
+    if len(turns) < 2:
+        return turns
+    out: list[dict] = []
+    for t in turns:
+        kind = _utterance_kind(t.get("text") or "")
+        if (
+            out
+            and out[-1]["speaker"] == t["speaker"]
+            and _utterance_kind(out[-1].get("text") or "") == "digit"
+            and kind == "digit"
+            and float(t["start"]) - float(out[-1]["end"]) <= DIGIT_MERGE_GAP_S
+            and not _other_speaker_in_span(
+                turns, t["speaker"], float(out[-1]["end"]), float(t["start"]), min_overlap=0.12
+            )
+        ):
+            out[-1]["end"] = max(float(out[-1]["end"]), float(t["end"]))
+            out[-1]["text"] = f"{out[-1]['text']} {t['text']}".strip()
+            out[-1]["asr_evidence"] = list(out[-1].get("asr_evidence") or []) + list(
+                t.get("asr_evidence") or []
+            )
+            out[-1]["asr_low_confidence"] = bool(out[-1].get("asr_low_confidence")) or bool(
+                t.get("asr_low_confidence")
+            )
+            out[-1]["digit_coalesced"] = True
+            continue
+        nt = dict(t)
+        nt["start"] = round(float(nt["start"]), 2)
+        nt["end"] = round(float(nt["end"]), 2)
+        out.append(nt)
+    for t in out:
+        t["start"] = round(float(t["start"]), 2)
+        t["end"] = round(float(t["end"]), 2)
+    return out
+
+
 def clean_segments(
     raw: list[dict], prompt: str | None = None
 ) -> tuple[list[dict], list[dict]]:
@@ -1208,6 +1272,7 @@ def clean_segments(
     turns = merge_turns(kept)
     turns = reconstruct_dialogue(turns)
     turns = split_dictation_turns(turns)
+    turns = coalesce_digit_spans(turns)
     # Final scrub on turn text (evidence may have been joined)
     for t in turns:
         t["text"] = scrub_asr_text(t.get("text") or "")
@@ -1282,9 +1347,6 @@ def reformat_existing_transcripts(*, do_scrub: bool = False) -> int:
             for k, v in r["stats"].items():
                 if k.startswith("kw:") or k in (
                     "channels",
-                    "enhanced",
-                    "cleanup_method",
-                    "cleanup_target",
                     "agent_segments",
                     "customer_segments",
                     "stt_source",
@@ -1297,69 +1359,6 @@ def reformat_existing_transcripts(*, do_scrub: bool = False) -> int:
         write_transcript_files(jf.with_suffix(""), r)
         n += 1
     return n
-
-
-def load_cleaned_channels(stem: str) -> tuple[dict[str, np.ndarray], str]:
-    """Load Agent/Customer monos (or stereo) from cleaned/. Raises FileNotFoundError."""
-    from audio_cleanup import load_cached_wav
-
-    agent_p = CLEANUP_DIR / f"{stem}_{SPEAKER_LEFT.lower()}.wav"
-    cust_p = CLEANUP_DIR / f"{stem}_{SPEAKER_RIGHT.lower()}.wav"
-    stereo_p = CLEANUP_DIR / f"{stem}_stereo.wav"
-
-    if agent_p.exists() and cust_p.exists():
-        agent = load_cached_wav(agent_p, sr=SR)
-        cust = load_cached_wav(cust_p, sr=SR)
-        n = max(len(agent), len(cust))
-        if len(agent) < n:
-            agent = np.pad(agent, (0, n - len(agent)))
-        if len(cust) < n:
-            cust = np.pad(cust, (0, n - len(cust)))
-        return {SPEAKER_LEFT: agent, SPEAKER_RIGHT: cust}, "stereo"
-
-    if stereo_p.exists():
-        y, file_sr = sf.read(stereo_p, dtype="float32", always_2d=True)
-        if file_sr != SR:
-            # resample each channel
-            left = librosa.resample(y[:, 0], orig_sr=file_sr, target_sr=SR)
-            right = librosa.resample(y[:, 1], orig_sr=file_sr, target_sr=SR)
-        else:
-            left, right = y[:, 0], y[:, 1]
-        return {
-            SPEAKER_LEFT: np.asarray(left, dtype=np.float32),
-            SPEAKER_RIGHT: np.asarray(right, dtype=np.float32),
-        }, "stereo"
-
-    if agent_p.exists():
-        return {SPEAKER_LEFT: load_cached_wav(agent_p, sr=SR)}, "mono"
-    if cust_p.exists():
-        return {SPEAKER_RIGHT: load_cached_wav(cust_p, sr=SR)}, "mono"
-
-    raise FileNotFoundError(
-        f"No cleaned WAVs for stem={stem!r} under {CLEANUP_DIR} "
-        f"(need *_agent.wav + *_customer.wav, or *_stereo.wav)"
-    )
-
-
-def cleaned_stems(force: bool) -> list[str]:
-    """Stems available in cleaned/ that still need STT (unless force)."""
-    stems: set[str] = set()
-    for p in CLEANUP_DIR.glob("*.wav"):
-        name = p.name
-        if name.startswith(".") or name.startswith("_"):
-            continue
-        for suffix in (
-            f"_{SPEAKER_LEFT.lower()}.wav",
-            f"_{SPEAKER_RIGHT.lower()}.wav",
-            "_stereo.wav",
-        ):
-            if name.endswith(suffix):
-                stems.add(name[: -len(suffix)])
-                break
-    ordered = sorted(stems)
-    if force:
-        return ordered
-    return [s for s in ordered if not (TXT_DIR / f"{s}.json").exists()]
 
 
 def process_file_moss(path: Path, asr, keywords: list[str]) -> dict:
@@ -1377,10 +1376,7 @@ def process_file_moss(path: Path, asr, keywords: list[str]) -> dict:
     dialogue = format_dialogue(turns)
     stats = analyse(plain, duration, speech, keywords)
     stats["channels"] = "moss-diarize"
-    stats["enhanced"] = False
     stats["stt_source"] = "input"
-    stats["cleanup_method"] = None
-    stats["cleanup_target"] = None
     stats["engine"] = "moss"
     stats["agent_segments"] = sum(1 for t in turns if t["speaker"] == SPEAKER_LEFT)
     stats["customer_segments"] = sum(1 for t in turns if t["speaker"] == SPEAKER_RIGHT)
@@ -1392,9 +1388,7 @@ def process_file_moss(path: Path, asr, keywords: list[str]) -> dict:
         "layout": "moss-diarize",
         "engine": "moss",
         "model": asr.model_id,
-        "enhanced": False,
         "stt_source": "input",
-        "cleanup_method": None,
         "text": dialogue,
         "segments": kept,
         "turns": turns,
@@ -1411,50 +1405,22 @@ def process_file(
     top_db: float,
     keywords: list[str],
     swap_channels: bool = False,
-    cleaner=None,
-    force_cleanup: bool = False,
-    cleanup_target: str = CLEANUP_TARGET,
-    cleanup_method: str = CLEANUP_METHOD,
-    from_cleaned: bool = False,
 ) -> dict:
-    source_name = path.name
-    used_cleaned = False
+    n_ch = probe_channels(path)
+    audio = load_audio(path, n_ch)
+    duration = len(audio) / SR
 
-    if from_cleaned:
-        chans, layout = load_cleaned_channels(path.stem)
-        duration = max(len(a) for a in chans.values()) / SR
-        used_cleaned = True
-        tqdm.write(f"[stt] {path.stem}: Whisper from cleaned/ ({layout})")
+    if audio.ndim == 2 and audio.shape[1] >= 2:
+        left, right = audio[:, 0], audio[:, 1]
+        if swap_channels:
+            left, right = right, left
+        chans = {SPEAKER_LEFT: left, SPEAKER_RIGHT: right}
+        layout = "stereo"
     else:
-        n_ch = probe_channels(path)
-        audio = load_audio(path, n_ch)
-        duration = len(audio) / SR
-
-        if audio.ndim == 2 and audio.shape[1] >= 2:
-            left, right = audio[:, 0], audio[:, 1]
-            if swap_channels:
-                left, right = right, left
-            chans = {SPEAKER_LEFT: left, SPEAKER_RIGHT: right}
-            layout = "stereo"
-        else:
-            mono = audio if audio.ndim == 1 else audio[:, 0]
-            tqdm.write(f"[warn] {path.name}: mono audio — labeling all speech as {SPEAKER_LEFT}")
-            chans = {SPEAKER_LEFT: mono}
-            layout = "mono"
-
-        if cleaner is not None:
-            tqdm.write(f"[cleanup] {path.name}: {cleanup_method} ({cleanup_target})…")
-            chans = cleanup_and_cache(
-                path,
-                chans,
-                cleaner,
-                CLEANUP_DIR,
-                force=force_cleanup,
-                target=cleanup_target,
-                write_pass_through=True,
-            )
-            write_stereo_mix(CLEANUP_DIR, path.stem, chans, SPEAKER_LEFT, SPEAKER_RIGHT)
-            used_cleaned = True
+        mono = audio if audio.ndim == 1 else audio[:, 0]
+        tqdm.write(f"[warn] {path.name}: mono audio — labeling all speech as {SPEAKER_LEFT}")
+        chans = {SPEAKER_LEFT: mono}
+        layout = "mono"
 
     raw_segments: list[dict] = []
     for speaker, mono in chans.items():
@@ -1468,12 +1434,7 @@ def process_file(
     dialogue = format_dialogue(turns)
     stats = analyse(plain, duration, speech, keywords)
     stats["channels"] = layout
-    stats["enhanced"] = used_cleaned
-    stats["stt_source"] = "cleaned" if from_cleaned or cleaner is not None else "input"
-    stats["cleanup_method"] = cleanup_method if cleaner is not None else (
-        "precomputed" if from_cleaned else None
-    )
-    stats["cleanup_target"] = cleanup_target if cleaner is not None or from_cleaned else None
+    stats["stt_source"] = "input"
     engine_name = getattr(asr, "engine_name", None)
     if engine_name is None:
         if asr.__class__.__name__ == "GemmaTranscriber":
@@ -1495,13 +1456,11 @@ def process_file(
     )
 
     result = {
-        "file": source_name if not from_cleaned else f"{path.stem} (from cleaned/)",
+        "file": path.name,
         "layout": layout,
         "engine": engine_name,
         "model": getattr(asr, "model_id", None),
-        "enhanced": used_cleaned,
-        "stt_source": stats["stt_source"],
-        "cleanup_method": stats["cleanup_method"],
+        "stt_source": "input",
         "text": dialogue,
         "segments": kept,
         "turns": turns,
@@ -1547,48 +1506,24 @@ def pending_files(force: bool) -> list[Path]:
     return [p for p in files if not (TXT_DIR / f"{p.stem}.json").exists()]
 
 
-def pending_stt_paths(force: bool, from_cleaned: bool) -> list[Path]:
-    """Jobs for the transcript stage: cleaned stems or raw input files."""
-    if from_cleaned:
-        # Dummy paths — only .stem is used when from_cleaned=True
-        return [CLEANUP_DIR / f"{stem}.wav" for stem in cleaned_stems(force)]
-    return pending_files(force)
-
-
 def resolve_stages(args) -> dict[str, bool]:
-    """If any of --cleanup/--enhance/--transcript/--llm is set, run only those; else defaults."""
-    stage_cleanup = bool(args.stage_enhance or getattr(args, "stage_cleanup", False))
-    explicit = stage_cleanup or args.stage_transcript or args.stage_llm or args.enhance_only
-    if args.enhance_only:
-        return {"enhance": True, "transcript": False, "llm": False}
+    """If any of --transcript/--llm is set, run only those; else defaults."""
+    explicit = args.stage_transcript or args.stage_llm
     if explicit:
         return {
-            "enhance": stage_cleanup,
             "transcript": bool(args.stage_transcript),
             "llm": bool(args.stage_llm),
         }
     return {
-        "enhance": ENHANCE_DEFAULT,
         "transcript": True,
         "llm": LLM_ENABLED_DEFAULT,
     }
 
 
-def run_batch(asr, args, keywords: list[str], cleaner=None) -> int:
-    from_cleaned = bool(getattr(args, "from_cleaned", STT_FROM_CLEANED))
+def run_batch(asr, args, keywords: list[str]) -> int:
     engine = (getattr(args, "engine", None) or "whisper").strip().lower()
-    # MOSS diarizes the full mix — always raw input/, ignore cleaned stereo split
-    if engine == "moss":
-        from_cleaned = False
-        cleaner = None
-    # If STT reads cleaned/, do not re-run cleanup in the same pass
-    if from_cleaned:
-        cleaner = None
-    files = pending_stt_paths(args.force, from_cleaned=from_cleaned)
-    target = getattr(args, "cleanup_target", None) or CLEANUP_TARGET
-    method = getattr(args, "cleanup_method", None) or CLEANUP_METHOD
-    src = "cleaned/" if from_cleaned else str(INPUT_DIR)
-    tqdm.write(f"STT source: {src} → {TXT_DIR}")
+    files = pending_files(args.force)
+    tqdm.write(f"STT source: {INPUT_DIR} → {TXT_DIR}")
     for path in tqdm(files, desc="Transcript", unit="file"):
         try:
             if engine == "moss":
@@ -1600,11 +1535,6 @@ def run_batch(asr, args, keywords: list[str], cleaner=None) -> int:
                     args.top_db,
                     keywords,
                     swap_channels=args.swap_channels,
-                    cleaner=cleaner,
-                    force_cleanup=args.force and cleaner is not None,
-                    cleanup_target=target,
-                    cleanup_method=method,
-                    from_cleaned=from_cleaned,
                 )
         except Exception as exc:
             tqdm.write(f"[error] {path.stem}: {exc}")
@@ -1651,20 +1581,7 @@ def run_pipeline(args, stages: dict[str, bool]) -> None:
         + ", ".join(f"{k}={'on' if v else 'off'}" for k, v in stages.items())
     )
 
-    if stages["enhance"] and not stages["transcript"]:
-        n = run_cleanup_only(args)
-        print(
-            f"Cleanup: {n} file(s) -> {CLEANUP_DIR}"
-            if n
-            else f"No files to clean (use --force)"
-        )
-    elif stages["transcript"]:
-        cleaner = None
-        if stages["enhance"]:
-            method = getattr(args, "cleanup_method", None) or CLEANUP_METHOD
-            cleaner = make_cleaner(
-                method=method, df_model=args.df_model, df_atten_lim=args.df_atten_lim
-            )
+    if stages["transcript"]:
         if args.engine == "moss":
             from moss_asr import MossTranscriber
 
@@ -1678,10 +1595,9 @@ def run_pipeline(args, stages: dict[str, bool]) -> None:
             asr = WhisperTranscriber(args.model, args.batch_size, args.beams)
         else:
             asr = Wav2Vec2Transcriber(use_lm=not args.no_lm, beam_width=args.beam_width)
-        n = run_batch(asr, args, keywords, cleaner)
+        n = run_batch(asr, args, keywords)
         if n == 0:
-            src = CLEANUP_DIR if getattr(args, "from_cleaned", STT_FROM_CLEANED) else INPUT_DIR
-            print(f"No new recordings for transcript in {src} (use --force)")
+            print(f"No new recordings for transcript in {INPUT_DIR} (use --force)")
 
     if stages["llm"]:
         ok, attempted = run_llm_stage(force=args.force, model=args.llm_model)
@@ -1700,23 +1616,10 @@ def main():
     ap.add_argument("--scrub", action="store_true",
                     help="rule-based ASR text scrub on existing JSON, then rebuild turns/.txt")
     # Stage selectors (if any set → only those; if none → full defaults from .env)
-    ap.add_argument("--cleanup", dest="stage_cleanup", action="store_true",
-                    help="stage: audio cleanup → ./cleaned/")
-    ap.add_argument("--enhance", dest="stage_enhance", action="store_true",
-                    help="alias for --cleanup")
     ap.add_argument("--transcript", dest="stage_transcript", action="store_true",
                     help="stage: Whisper/wav2vec2/moss STT")
-    ap.add_argument(
-        "--from-cleaned",
-        dest="from_cleaned",
-        action=argparse.BooleanOptionalAction,
-        default=STT_FROM_CLEANED,
-        help="STT from cleaned/ WAVs (default: off — raw input/). Use --from-cleaned to enable",
-    )
     ap.add_argument("--llm", dest="stage_llm", action="store_true",
                     help="stage: dialogue LLM + digit recovery → ./llm_output/")
-    ap.add_argument("--enhance-only", action="store_true",
-                    help="alias for --cleanup alone (no STT / LLM)")
     ap.add_argument(
         "--engine",
         choices=["whisper", "wav2vec2", "moss", "gemma"],
@@ -1731,23 +1634,8 @@ def main():
     ap.add_argument("--top-db", type=float, default=TOP_DB_DEFAULT, help="silence threshold; raise for noisy recordings")
     ap.add_argument("--swap-channels", action="store_true",
                     help="swap L/R if your layout is reversed (default: left=Agent, right=Customer)")
-    ap.add_argument(
-        "--cleanup-method",
-        choices=["call", "light", "deepfilter"],
-        default=CLEANUP_METHOD if CLEANUP_METHOD in ("call", "light", "deepfilter") else "call",
-        help="cleanup backend: call (phone stack, default), light, or deepfilter",
-    )
-    ap.add_argument(
-        "--cleanup-target",
-        choices=["customer", "agent", "both"],
-        default=CLEANUP_TARGET if CLEANUP_TARGET in ("customer", "agent", "both") else "customer",
-        help="which channel(s) to denoise (others written as pass-through)",
-    )
-    ap.add_argument("--df-model", default=DF_MODEL, help="DeepFilterNet model name (default: DeepFilterNet3)")
-    ap.add_argument("--df-atten-lim", type=float, default=DF_ATTEN_LIM_DB,
-                    help="deepfilter only: max noise cut in dB (e.g. 8 or 12). omit = full DF strength")
     ap.add_argument("--llm-model", default=LLM_MODEL,
-                    help="LLM model id (ollama: qwen3:30b-a3b-instruct-2507-q4_K_M | openrouter: qwen/qwen3-30b-a3b-instruct-2507)")
+                    help="LLM model id (ollama: qwen3.8:27b-iq4xs | openrouter: qwen/qwen3.8-27b)")
     args = ap.parse_args()
 
     INPUT_DIR.mkdir(exist_ok=True)

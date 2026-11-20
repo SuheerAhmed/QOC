@@ -1,5 +1,6 @@
-# Virtualenv
+# Virtualenv (never push)
 .venv/
+.venv/**
 venv/
 env/
 
@@ -12,20 +13,40 @@ input/**
 !input/.gitkeep
 output/**
 !output/.gitkeep
-cleaned/
+Recordings/
 stt_output/
 stt_moss/
+stt_wav2vec2/
+stt_gemma/
 llm_output/
 uploads/
 runs/
+batches/
+stt_cache/
+llm_cache/
+score_cache/
 frontend/node_modules/
 frontend/dist/
 
-# Local HF / MOSS weights (keep folder READMEs)
+# Local HF / MOSS weights (keep folder READMEs only — never push weights)
 models/**
 !models/README.md
 !models/**/
 !models/**/README.md
+# Belt-and-suspenders: ignore common large weight/artifacts even if rules change
+models/**/*.safetensors
+models/**/*.bin
+models/**/*.gguf
+models/**/*.pt
+models/**/*.pth
+models/**/*.onnx
+models/**/*.ckpt
+models/**/*.h5
+models/**/*.msgpack
+models/**/*.zip
+models/**/*.tar
+models/**/*.tar.gz
+models/**/*.7z
 
 # MOSS vendored upstream: keep source, ignore its local venv / caches
 third_party/MOSS-Transcribe-Diarize/.venv/
