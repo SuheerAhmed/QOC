@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import "./App.css";
 import CallReport from "./CallReport";
+import ConfirmDialog from "./ConfirmDialog";
 import Dashboard from "./Dashboard";
 import IconButton, { TrashIcon } from "./IconButton";
 import Layout, { type Tab } from "./Layout";
-import Settings from "./Settings";
-import { labelFor } from "./format";
+import Settings, { LOCKED_LLM_ID, LOCKED_STT_ID } from "./Settings";
 import {
   validateBatchDefaults,
   validateBatchManifest,
@@ -31,9 +31,18 @@ const STAGES: Record<string, string> = {
 
 type SessionsTab = "completed" | "queue";
 
+type DeleteConfirm =
+  | { mode: "one"; id: string; name: string; fromQueue?: boolean }
+  | { mode: "bulk"; ids: string[]; fromQueue: boolean };
+
 const LS_STT = "qace.stt";
 const LS_LLM = "qace.llm";
-const LS_FORCE = "qace.forceStt";
+/** v2: default cache-on for demo speed (old key may have Force fresh stuck on). */
+const LS_FORCE = "qace.forceStt.v2";
+
+const SESSIONS_DEFAULT_PAGE_SIZE = 8;
+const SESSIONS_MIN_PAGE_SIZE = 1;
+const SESSIONS_MAX_PAGE_SIZE = 500;
 
 function emptyScores(tmpl: CriteriaTemplate | undefined): Record<string, string> {
   const out: Record<string, string> = {};
@@ -88,10 +97,16 @@ export default function App() {
   const [sttOptions, setSttOptions] = useState<Option[]>([]);
   const [llmOptions, setLlmOptions] = useState<Option[]>([]);
   const [templates, setTemplates] = useState<CriteriaTemplate[]>([]);
-  const [stt, setStt] = useState(() => localStorage.getItem(LS_STT) || "whisper");
-  const [llm, setLlm] = useState(() => localStorage.getItem(LS_LLM) || "");
+  const [stt, setStt] = useState(LOCKED_STT_ID);
+  const [llm, setLlm] = useState(LOCKED_LLM_ID);
   const [intakeMode, setIntakeMode] = useState<"single" | "batch">("single");
   const [intakeOpen, setIntakeOpen] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [sessionsOpen, setSessionsOpen] = useState(false);
+  const [selectedSessionIds, setSelectedSessionIds] = useState<string[]>([]);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [deleteConfirm, setDeleteConfirm] = useState<DeleteConfirm | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [batchFiles, setBatchFiles] = useState<File[]>([]);
   const [manifestText, setManifestText] = useState("");
@@ -105,6 +120,7 @@ export default function App() {
   const accordionRef = useRef<HTMLDivElement>(null);
   const [callId, setCallId] = useState("");
   const [officerId, setOfficerId] = useState("");
+  const [officerName, setOfficerName] = useState("");
   const [callCategory, setCallCategory] = useState("inbound");
   const [qaccOverall, setQaccOverall] = useState("");
   const [paramScores, setParamScores] = useState<Record<string, string>>({});
@@ -118,12 +134,17 @@ export default function App() {
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [queueItems, setQueueItems] = useState<RunSummary[]>([]);
   const [sessionsTab, setSessionsTab] = useState<SessionsTab>("completed");
+  const [sessionsPage, setSessionsPage] = useState(1);
+  const [sessionsPageDraft, setSessionsPageDraft] = useState("1");
+  const [sessionsPageSize, setSessionsPageSize] = useState(SESSIONS_DEFAULT_PAGE_SIZE);
+  const [sessionsPageSizeDraft, setSessionsPageSizeDraft] = useState(
+    String(SESSIONS_DEFAULT_PAGE_SIZE)
+  );
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [selectedRun, setSelectedRun] = useState<Job | null>(null);
   const [runsError, setRunsError] = useState<string | null>(null);
   const [dash, setDash] = useState<Dash | null>(null);
   const [dashError, setDashError] = useState<string | null>(null);
-  const [dashAnimKey, setDashAnimKey] = useState(0);
 
   const activeTemplate = useMemo(
     () => templates.find((t) => t.category === callCategory),
@@ -171,10 +192,35 @@ export default function App() {
       if (!res.ok) throw new Error("Failed");
       setDash(await res.json());
       setDashError(null);
-      // Remount charts so Recharts entry animation plays on every refresh.
-      setDashAnimKey((k) => k + 1);
     } catch {
       setDashError("Could not load dashboard.");
+    }
+  }, []);
+
+  const refreshOptions = useCallback(async (opts?: { initDefaults?: boolean }) => {
+    const initDefaults = !!opts?.initDefaults;
+    try {
+      const r = await fetch("/api/options");
+      const data = await r.json();
+      setSttOptions(data.stt || []);
+      setLlmOptions(data.llm || []);
+      setTemplates(data.criteria_templates || []);
+      setApiOk(true);
+      if (!initDefaults) return;
+      // Demo lock: Whisper large-v3 + local Qwen3.8 27B only.
+      setStt(LOCKED_STT_ID);
+      setLlm(LOCKED_LLM_ID);
+      const cat = data.defaults?.call_category || "inbound";
+      setCallCategory(cat);
+      const tmpl = (data.criteria_templates || []).find(
+        (t: CriteriaTemplate) => t.category === cat
+      );
+      setParamScores(emptyScores(tmpl));
+    } catch {
+      setApiOk(false);
+      if (initDefaults) {
+        setError("Could not reach API. Start uvicorn on port 8000.");
+      }
     }
   }, []);
 
@@ -182,38 +228,7 @@ export default function App() {
     fetch("/api/health")
       .then((r) => setApiOk(r.ok))
       .catch(() => setApiOk(false));
-    fetch("/api/options")
-      .then((r) => r.json())
-      .then((data) => {
-        setSttOptions(data.stt || []);
-        setLlmOptions(data.llm || []);
-        setTemplates(data.criteria_templates || []);
-        const savedStt = localStorage.getItem(LS_STT);
-        const savedLlm = localStorage.getItem(LS_LLM);
-        const sttIds = new Set((data.stt || []).map((o: Option) => o.id));
-        const llmIds = new Set((data.llm || []).map((o: Option) => o.id));
-        setStt(
-          savedStt && sttIds.has(savedStt)
-            ? savedStt
-            : data.defaults?.stt || "whisper"
-        );
-        setLlm(
-          savedLlm && llmIds.has(savedLlm)
-            ? savedLlm
-            : data.defaults?.llm || data.llm?.[0]?.id || ""
-        );
-        const cat = data.defaults?.call_category || "inbound";
-        setCallCategory(cat);
-        const tmpl = (data.criteria_templates || []).find(
-          (t: CriteriaTemplate) => t.category === cat
-        );
-        setParamScores(emptyScores(tmpl));
-        setApiOk(true);
-      })
-      .catch(() => {
-        setApiOk(false);
-        setError("Could not reach API. Start uvicorn on port 8000.");
-      });
+    refreshOptions({ initDefaults: true });
     refreshRuns();
     refreshDash();
     refreshQueue().then((items) => {
@@ -234,7 +249,7 @@ export default function App() {
         }
       }
     });
-  }, [refreshRuns, refreshDash, refreshQueue]);
+  }, [refreshRuns, refreshDash, refreshQueue, refreshOptions]);
 
   useEffect(() => {
     setParamScores((prev) => {
@@ -465,6 +480,7 @@ export default function App() {
     }
     return validateBatchDefaults(
       officerId,
+      officerName,
       callCategory,
       qaccOverall,
       paramScores,
@@ -475,6 +491,7 @@ export default function App() {
     batchFiles,
     manifestText,
     officerId,
+    officerName,
     callCategory,
     qaccOverall,
     paramScores,
@@ -495,6 +512,7 @@ export default function App() {
       return;
     }
     setFile(f);
+    setDetailsOpen(true);
     if (!callId.trim()) setCallId(f.name.replace(/\.[^.]+$/, ""));
   }, [callId]);
 
@@ -505,6 +523,7 @@ export default function App() {
     }
     const next = Array.from(list).filter((f) => !/\.(csv|json|txt)$/i.test(f.name));
     setBatchFiles(next);
+    if (next.length) setDetailsOpen(true);
   }, []);
 
   const pickManifest = useCallback(async (f: File | null | undefined) => {
@@ -557,6 +576,7 @@ export default function App() {
           "filename",
           "call_id",
           "officer_id",
+          "officer_name",
           "call_category",
           "qacc_overall",
           ...paramIds,
@@ -565,6 +585,7 @@ export default function App() {
           "call-sample-01.mp3",
           "C-1001",
           "OF-22",
+          "Ayesha Khan",
           category,
           "82",
           ...paramIds.map((id) =>
@@ -575,6 +596,7 @@ export default function App() {
           "call-sample-02.mp3",
           "C-1002",
           "OF-22",
+          "Ayesha Khan",
           category,
           "76",
           ...paramIds.map((id) => {
@@ -595,6 +617,7 @@ export default function App() {
             filename: "call-sample-01.mp3",
             call_id: "C-1001",
             officer_id: "OF-22",
+            officer_name: "Ayesha Khan",
             call_category: category,
             qacc_overall: 82,
             qacc_scores: Object.fromEntries(
@@ -607,6 +630,7 @@ export default function App() {
             filename: "call-sample-02.mp3",
             call_id: "C-1002",
             officer_id: "OF-22",
+            officer_name: "Ayesha Khan",
             call_category: category,
             qacc_overall: 76,
             qacc_scores: Object.fromEntries(
@@ -632,52 +656,191 @@ export default function App() {
     [activeTemplate, callCategory]
   );
 
+  const afterDeletes = useCallback(
+    async (ids: string[], opts?: { fromQueue?: boolean }) => {
+      for (const id of ids) deadJobIdsRef.current.add(id);
+      if (selectedRunId && ids.includes(selectedRunId)) {
+        setSelectedRunId(null);
+        setSelectedRun(null);
+      }
+      if (job?.id && ids.includes(job.id)) setJob(null);
+      setSelectedSessionIds((cur) => cur.filter((id) => !ids.includes(id)));
+      const remaining = await refreshQueue();
+      await refreshRuns();
+      await refreshDash();
+      if (!remaining || remaining.length === 0) {
+        setBusy(false);
+        if (opts?.fromQueue) setSessionsTab("completed");
+      } else if (opts?.fromQueue) {
+        const active = remaining.find((i) => i.status === "running") || remaining[0];
+        if (active?.id && !deadJobIdsRef.current.has(active.id)) {
+          setJob({
+            id: active.id,
+            status: active.status || "queued",
+            stage: active.stage,
+            progress: active.progress,
+            message: active.message,
+            source_name: active.source_name,
+            call_id: active.call_id,
+          });
+          setBusy(true);
+        }
+      }
+    },
+    [selectedRunId, job?.id, refreshRuns, refreshDash, refreshQueue]
+  );
+
   const deleteRun = useCallback(
-    async (id: string, label?: string, opts?: { fromQueue?: boolean }) => {
-      const name = label || id;
-      const prompt = opts?.fromQueue
-        ? `Remove “${name}” from the queue and delete its data? This cannot be undone.`
-        : `Delete session “${name}”? This cannot be undone.`;
-      if (!window.confirm(prompt)) return;
-      try {
+    (id: string, label?: string, opts?: { fromQueue?: boolean }) => {
+      setDeleteConfirm({
+        mode: "one",
+        id,
+        name: label || id,
+        fromQueue: opts?.fromQueue,
+      });
+    },
+    []
+  );
+
+  const deleteSelectedSessions = useCallback(() => {
+    const ids = selectedSessionIds.filter(Boolean);
+    if (!ids.length) return;
+    setDeleteConfirm({
+      mode: "bulk",
+      ids,
+      fromQueue: sessionsTab === "queue",
+    });
+  }, [selectedSessionIds, sessionsTab]);
+
+  const cancelDeleteConfirm = useCallback(() => {
+    if (deleteBusy) return;
+    setDeleteConfirm(null);
+  }, [deleteBusy]);
+
+  const executeDeleteConfirm = useCallback(async () => {
+    if (!deleteConfirm) return;
+    setDeleteBusy(true);
+    setError(null);
+    try {
+      if (deleteConfirm.mode === "one") {
+        const { id, fromQueue } = deleteConfirm;
         const res = await fetch(`/api/runs/${id}`, { method: "DELETE" });
         if (!res.ok) {
           const data = await res.json().catch(() => ({}));
           throw new Error(data.detail || "Delete failed");
         }
-        if (selectedRunId === id) {
-          setSelectedRunId(null);
-          setSelectedRun(null);
+        await afterDeletes([id], { fromQueue });
+      } else {
+        const { ids, fromQueue } = deleteConfirm;
+        setBulkBusy(true);
+        const res = await fetch("/api/runs/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || "Bulk delete failed");
+        const deleted: string[] = Array.isArray(data.deleted) ? data.deleted : ids;
+        await afterDeletes(deleted, { fromQueue });
+        if (Array.isArray(data.errors) && data.errors.length) {
+          setError(`Deleted ${deleted.length}; ${data.errors.length} failed`);
         }
-        deadJobIdsRef.current.add(id);
-        if (job?.id === id) setJob(null);
-        const remaining = await refreshQueue();
-        await refreshRuns();
-        await refreshDash();
-        if (!remaining || remaining.length === 0) {
-          setBusy(false);
-          if (opts?.fromQueue) setSessionsTab("completed");
-        } else if (opts?.fromQueue) {
-          const active = remaining.find((i) => i.status === "running") || remaining[0];
-          if (active?.id && !deadJobIdsRef.current.has(active.id)) {
-            setJob({
-              id: active.id,
-              status: active.status || "queued",
-              stage: active.stage,
-              progress: active.progress,
-              message: active.message,
-              source_name: active.source_name,
-              call_id: active.call_id,
-            });
-            setBusy(true);
-          }
-        }
-      } catch (e) {
-        setError(e instanceof Error ? e.message : "Delete failed");
       }
-    },
-    [selectedRunId, job?.id, refreshRuns, refreshDash, refreshQueue]
-  );
+      setDeleteConfirm(null);
+    } catch (e) {
+      setError(
+        e instanceof Error
+          ? e.message
+          : deleteConfirm.mode === "bulk"
+            ? "Bulk delete failed"
+            : "Delete failed"
+      );
+      setDeleteConfirm(null);
+    } finally {
+      setDeleteBusy(false);
+      setBulkBusy(false);
+    }
+  }, [deleteConfirm, afterDeletes]);
+
+  const deleteDialogCopy = useMemo(() => {
+    if (!deleteConfirm) {
+      return { title: "", message: "", confirmLabel: "Delete" };
+    }
+    if (deleteConfirm.mode === "one") {
+      const { name, fromQueue } = deleteConfirm;
+      return fromQueue
+        ? {
+            title: "Remove from queue",
+            message: `Remove “${name}” from the queue and delete its data? This cannot be undone.`,
+            confirmLabel: "Remove",
+          }
+        : {
+            title: "Delete session",
+            message: `Delete session “${name}”? This cannot be undone.`,
+            confirmLabel: "Delete",
+          };
+    }
+    const { ids, fromQueue } = deleteConfirm;
+    const n = ids.length;
+    return fromQueue
+      ? {
+          title: "Remove queued sessions",
+          message: `Remove ${n} queued session${n === 1 ? "" : "s"} and delete their data? This cannot be undone.`,
+          confirmLabel: "Remove",
+        }
+      : {
+          title: "Delete sessions",
+          message: `Delete ${n} session${n === 1 ? "" : "s"}? This cannot be undone.`,
+          confirmLabel: "Delete",
+        };
+  }, [deleteConfirm]);
+
+  const toggleSessionSelect = useCallback((id: string) => {
+    setSelectedSessionIds((cur) =>
+      cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]
+    );
+  }, []);
+
+  function applySessionsPageSize(raw: string) {
+    const n = Number.parseInt(raw, 10);
+    if (!Number.isFinite(n)) {
+      setSessionsPageSizeDraft(String(sessionsPageSize));
+      return;
+    }
+    const next = Math.min(
+      SESSIONS_MAX_PAGE_SIZE,
+      Math.max(SESSIONS_MIN_PAGE_SIZE, n)
+    );
+    setSessionsPageSize(next);
+    setSessionsPageSizeDraft(String(next));
+    setSessionsPage(1);
+  }
+
+  function applySessionsPageJump(raw: string, total: number) {
+    const n = Number.parseInt(raw, 10);
+    if (!Number.isFinite(n)) {
+      setSessionsPageDraft(String(sessionsPage));
+      return;
+    }
+    const next = Math.min(Math.max(1, total), Math.max(1, n));
+    setSessionsPage(next);
+    setSessionsPageDraft(String(next));
+  }
+
+  const sessionsTotalPages = Math.max(1, Math.ceil(runs.length / sessionsPageSize));
+  const sessionsSafePage = Math.min(sessionsPage, sessionsTotalPages);
+  const sessionsStart = (sessionsSafePage - 1) * sessionsPageSize;
+  const completedPageRows = runs.slice(sessionsStart, sessionsStart + sessionsPageSize);
+  const sessionsFrom = runs.length === 0 ? 0 : sessionsStart + 1;
+  const sessionsTo = Math.min(sessionsStart + sessionsPageSize, runs.length);
+
+  useEffect(() => {
+    if (sessionsPage !== sessionsSafePage) setSessionsPage(sessionsSafePage);
+  }, [sessionsPage, sessionsSafePage]);
+
+  useEffect(() => {
+    setSessionsPageDraft(String(sessionsSafePage));
+  }, [sessionsSafePage]);
 
   function buildQaccScores(): Record<string, number | { outcome: string; score: null }> {
     const out: Record<string, number | { outcome: string; score: null }> = {};
@@ -699,6 +862,16 @@ export default function App() {
       setError(batchGate.errors[0] || "Batch intake incomplete");
       return;
     }
+    if (intakeMode === "single") {
+      if (!officerId.trim()) {
+        setError("Officer ID is required");
+        return;
+      }
+      if (!officerName.trim()) {
+        setError("Officer name is required");
+        return;
+      }
+    }
     setError(null);
     setBusy(true);
     setBatch(null);
@@ -716,6 +889,7 @@ export default function App() {
         body.append("stt_engine", stt);
         body.append("llm_model", llm);
         body.append("officer_id", officerId.trim());
+        body.append("officer_name", officerName.trim());
         body.append("call_category", callCategory);
         if (qaccOverall.trim() !== "") body.append("qacc_overall", qaccOverall.trim());
         body.append("qacc_scores", JSON.stringify(buildQaccScores()));
@@ -754,6 +928,7 @@ export default function App() {
       body.append("llm_model", llm);
       body.append("call_id", callId.trim() || file.name.replace(/\.[^.]+$/, ""));
       body.append("officer_id", officerId.trim() || "unknown");
+      body.append("officer_name", officerName.trim());
       body.append("call_category", callCategory);
       if (qaccOverall.trim() !== "") body.append("qacc_overall", qaccOverall.trim());
       body.append("qacc_scores", JSON.stringify(buildQaccScores()));
@@ -796,26 +971,37 @@ export default function App() {
     if (busy) setIntakeOpen(true);
   }, [busy]);
 
+  useEffect(() => {
+    if (selectedRunId || queueItems.length > 0 || busy) setSessionsOpen(true);
+  }, [selectedRunId, queueItems.length, busy]);
+
+  useEffect(() => {
+    setSelectedSessionIds([]);
+  }, [sessionsTab]);
+
   const intakeExpanded = !isMobile || intakeOpen;
 
   const reportNode = viewing?.result ? (
-    <CallReport
-      result={viewing.result}
-      sttOptions={sttOptions}
-      llmOptions={llmOptions}
-      displayName={displayName}
-      jobId={viewing.id}
-      onReviewed={(data) => {
-        const j = data as Job;
-        setSelectedRun(j);
-        setJob(j);
-        refreshRuns();
-        refreshDash();
-      }}
-    />
+    <div key={viewing.id} className="report-enter">
+      <CallReport
+        result={viewing.result}
+        sttOptions={sttOptions}
+        llmOptions={llmOptions}
+        displayName={displayName}
+        jobId={viewing.id}
+        onReviewed={(data) => {
+          const j = data as Job;
+          setSelectedRun(j);
+          setJob(j);
+          refreshRuns();
+          refreshDash();
+        }}
+      />
+    </div>
   ) : null;
 
   return (
+    <>
     <Layout
       tab={tab}
       apiOk={apiOk}
@@ -828,15 +1014,14 @@ export default function App() {
         <Dashboard
           data={dash}
           error={dashError}
-          animKey={dashAnimKey}
-          sttOptions={sttOptions}
-          llmOptions={llmOptions}
+          onRetry={refreshDash}
           selectedId={selectedRunId}
           onOpenRun={(id) => {
             setSelectedRunId(id);
             setTab("analyze");
           }}
           onDeleteRun={deleteRun}
+          onEvaluate={() => setTab("analyze")}
         />
       ) : tab === "settings" ? (
         <Settings
@@ -845,9 +1030,15 @@ export default function App() {
           stt={stt}
           llm={llm}
           forceStt={forceStt}
-          onStt={setStt}
-          onLlm={setLlm}
+          templates={templates}
+          onStt={(id) => {
+            if (id === LOCKED_STT_ID) setStt(id);
+          }}
+          onLlm={(id) => {
+            if (id === LOCKED_LLM_ID) setLlm(id);
+          }}
           onForceStt={setForceStt}
+          onCriteriaChanged={() => refreshOptions()}
         />
       ) : (
         <div className="analyze-layout">
@@ -861,18 +1052,16 @@ export default function App() {
               >
                 <div className="card-head intake-toggle-head">
                   <div className="intake-toggle-titles">
-                    <h2>QACC sample intake</h2>
-                    <span className="intake-toggle-sub">Recording + original scores</span>
+                    <h2>Intake</h2>
                   </div>
                   <span className="intake-toggle-action">
-                    {intakeOpen ? "Hide" : "New evaluation"}
+                    {intakeOpen ? "Hide" : "New"}
                   </span>
                 </div>
               </button>
             ) : (
               <div className="card-head">
-                <h2>QACC sample intake</h2>
-                <span>Recording + original scores</span>
+                <h2>Intake</h2>
               </div>
             )}
 
@@ -883,14 +1072,14 @@ export default function App() {
                 className={intakeMode === "single" ? "mode-tab active" : "mode-tab"}
                 onClick={() => setIntakeMode("single")}
               >
-                Single call
+                Single
               </button>
               <button
                 type="button"
                 className={intakeMode === "batch" ? "mode-tab active" : "mode-tab"}
                 onClick={() => setIntakeMode("batch")}
               >
-                Batch sample
+                Batch
               </button>
             </div>
 
@@ -943,15 +1132,15 @@ export default function App() {
                   {file ? (
                     <div className="upload-meta">
                       <strong className="upload-name">{file.name}</strong>
-                      <em>{formatBytes(file.size)} · click or drop to replace</em>
+                      <em>{formatBytes(file.size)}</em>
                     </div>
                   ) : (
                     <div className="upload-meta">
-                      <strong>Drop audio here or browse</strong>
-                      <em>MP3, WAV, M4A, OGG, FLAC · required</em>
+                      <strong>Drop audio or browse</strong>
+                      <em>MP3, WAV, M4A…</em>
                     </div>
                   )}
-                  <span className="upload-cta">{file ? "Replace file" : "Browse files"}</span>
+                  <span className="upload-cta">{file ? "Replace" : "Browse"}</span>
                 </div>
                 {file ? (
                   <button
@@ -1016,16 +1205,16 @@ export default function App() {
                   </div>
                   {batchFiles.length ? (
                     <div className="upload-meta">
-                      <strong className="upload-name">{batchFiles.length} files selected</strong>
-                      <em>Processed one-by-one · click to change</em>
+                      <strong className="upload-name">{batchFiles.length} files</strong>
+                      <em>Sequential run</em>
                     </div>
                   ) : (
                     <div className="upload-meta">
-                      <strong>Drop multiple audio files</strong>
-                      <em>QACC sample package · MP3 / WAV / M4A…</em>
+                      <strong>Drop audio files</strong>
+                      <em>MP3, WAV, M4A…</em>
                     </div>
                   )}
-                  <span className="upload-cta">{batchFiles.length ? "Replace files" : "Browse files"}</span>
+                  <span className="upload-cta">{batchFiles.length ? "Replace" : "Browse"}</span>
                 </div>
                 {batchFiles.length ? (
                   <ul className="batch-file-list">
@@ -1044,7 +1233,7 @@ export default function App() {
                       className="linkish"
                       onClick={() => manifestInputRef.current?.click()}
                     >
-                      {manifestName ? `Manifest: ${manifestName}` : "Attach manifest (CSV / JSON)"}
+                      {manifestName ? `Manifest: ${manifestName}` : "Manifest (optional)"}
                     </button>
                     <input
                       ref={manifestInputRef}
@@ -1100,292 +1289,539 @@ export default function App() {
                   </ul>
                 ) : null}
                 {!manifestText.trim() && batchFiles.length > 0 && !batchGate.ok ? (
-                  <p className="hint">
-                    Fill Officer ID, overall score, and required parameter scores below — or attach
-                    a complete manifest — before running the batch.
-                  </p>
+                  <p className="hint">Complete metadata below or attach a manifest.</p>
                 ) : null}
               </div>
             )}
 
-            <div className="intake-section">
-              <p className="intake-section-label">
-                {intakeMode === "batch" ? "Default metadata (per-file overrides via manifest)" : "Call metadata"}
-              </p>
-              {intakeMode === "single" ? (
-                <label className="field">
-                  <span>Call ID / reference</span>
-                  <input
-                    value={callId}
-                    onChange={(e) => setCallId(e.target.value)}
-                    placeholder="From QACC sample"
-                  />
-                </label>
-              ) : null}
-
-              <label className="field">
-                <span>Officer ID</span>
-                <input
-                  value={officerId}
-                  onChange={(e) => setOfficerId(e.target.value)}
-                  placeholder="Agent / officer identifier"
-                />
-              </label>
-
-              <label className="field">
-                <span>Call category</span>
-                <select
-                  value={callCategory}
-                  onChange={(e) => setCallCategory(e.target.value)}
-                >
-                  {templates.map((t) => (
-                    <option key={t.category} value={t.category}>
-                      {t.label} ({t.version})
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-
-            <div className="intake-section">
-              <p className="intake-section-label">Original QACC scores</p>
-              <label className="field">
-                <span>Overall score (0–100)</span>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  value={qaccOverall}
-                  onChange={(e) => {
-                    const next = acceptScore(e.target.value, 100);
-                    if (next === null) {
-                      setScoreHint("Overall score must be between 0 and 100");
-                      return;
-                    }
-                    setScoreHint(null);
-                    setQaccOverall(next);
-                  }}
-                  placeholder="0–100"
-                />
-              </label>
-
-              <div className="param-scores">
-                <div className="card-head tight">
-                  <h2>Parameter scores</h2>
-                  <button
-                    type="button"
-                    className="linkish"
-                    onClick={() => {
-                      setParamScores(fullCreditScores(activeTemplate));
-                      setScoreHint(null);
-                    }}
-                  >
-                    Prefill full credit
-                  </button>
-                </div>
-                {activeTemplate?.parameters.map((p) => (
-                  <label className="field compact" key={p.id}>
-                    <span>
-                      {p.name} <em>(max {p.max_points})</em>
-                    </span>
-                    <input
-                      type="text"
-                      inputMode="decimal"
-                      value={paramScores[p.id] ?? ""}
-                      onChange={(e) => {
-                        const next = acceptScore(e.target.value, p.max_points);
-                        if (next === null) {
-                          setScoreHint(`${p.name}: max is ${p.max_points}`);
-                          return;
-                        }
-                        setScoreHint(null);
-                        setParamScores((s) => ({ ...s, [p.id]: next }));
-                      }}
-                      placeholder={p.allow_na ? "blank = N/A" : `0–${p.max_points}`}
+            <div className={`intake-details${detailsOpen ? " open" : ""}`}>
+              <button
+                type="button"
+                className="intake-details-trigger"
+                aria-expanded={detailsOpen}
+                onClick={() => setDetailsOpen((v) => !v)}
+              >
+                <span className="intake-details-titles">
+                  <strong>Metadata &amp; scores</strong>
+                  <em>
+                    {intakeMode === "batch" ? "Defaults · QACC · run" : "Call · QACC · run"}
+                  </em>
+                </span>
+                <span className="intake-details-arrow" aria-hidden>
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none">
+                    <path
+                      d={detailsOpen ? "M4 10l4-4 4 4" : "M4 6l4 4 4-4"}
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
                     />
-                  </label>
-                ))}
-                {scoreHint ? <p className="field-error">{scoreHint}</p> : null}
-              </div>
-            </div>
+                  </svg>
+                </span>
+              </button>
 
-            <button className="run" type="button" disabled={!canRun} onClick={onAnalyze}>
-              {queueBusy
-                ? intakeMode === "batch"
-                  ? `Add batch to queue (${batchFiles.length || 0})`
-                  : "Add to queue"
-                : intakeMode === "batch"
-                  ? `Run batch (${batchFiles.length || 0})`
-                  : "Run secondary evaluation"}
-            </button>
+              <div className="intake-details-panel" aria-hidden={!detailsOpen}>
+                <div className="intake-details-body">
+                  <div className="intake-section intake-section-first">
+                    <p className="intake-section-label">
+                      {intakeMode === "batch" ? "Defaults" : "Metadata"}
+                    </p>
+                    {intakeMode === "single" ? (
+                      <label className="field">
+                        <span>Call ID</span>
+                        <input
+                          value={callId}
+                          onChange={(e) => setCallId(e.target.value)}
+                          placeholder="Optional"
+                        />
+                      </label>
+                    ) : null}
 
-            {queueBusy || (job && job.status !== "done" && job.status !== "error" && job.status !== "cancelled") ? (
-              <div className="progress" aria-live="polite">
-                <div className="bar">
-                  <i style={{ width: `${Math.round((job?.progress || batch?.progress || 0.05) * 100)}%` }} />
+                    <label className="field">
+                      <span>Officer ID</span>
+                      <input
+                        value={officerId}
+                        onChange={(e) => setOfficerId(e.target.value)}
+                        placeholder="Required"
+                      />
+                    </label>
+
+                    <label className="field">
+                      <span>Officer name</span>
+                      <input
+                        value={officerName}
+                        onChange={(e) => setOfficerName(e.target.value)}
+                        placeholder="Required"
+                      />
+                    </label>
+
+                    <label className="field">
+                      <span>Call category</span>
+                      <select
+                        value={callCategory}
+                        onChange={(e) => setCallCategory(e.target.value)}
+                      >
+                        {templates.map((t) => (
+                          <option key={t.category} value={t.category}>
+                            {t.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+
+                  <div className="intake-section">
+                    <p className="intake-section-label">QACC scores</p>
+                    <label className="field">
+                      <span>Overall (0–100)</span>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        value={qaccOverall}
+                        onChange={(e) => {
+                          const next = acceptScore(e.target.value, 100);
+                          if (next === null) {
+                            setScoreHint("Overall score must be between 0 and 100");
+                            return;
+                          }
+                          setScoreHint(null);
+                          setQaccOverall(next);
+                        }}
+                        placeholder="0–100"
+                      />
+                    </label>
+
+                    <div className="param-scores">
+                      <div className="card-head tight">
+                        <h2>Parameter scores</h2>
+                        <button
+                          type="button"
+                          className="linkish"
+                          onClick={() => {
+                            setParamScores(fullCreditScores(activeTemplate));
+                            setScoreHint(null);
+                          }}
+                        >
+                          Full credit
+                        </button>
+                      </div>
+                      {activeTemplate?.parameters.map((p) => (
+                        <label className="field compact" key={p.id}>
+                          <span>
+                            {p.name} <em>(max {p.max_points})</em>
+                          </span>
+                          <input
+                            type="text"
+                            inputMode="decimal"
+                            value={paramScores[p.id] ?? ""}
+                            onChange={(e) => {
+                              const next = acceptScore(e.target.value, p.max_points);
+                              if (next === null) {
+                                setScoreHint(`${p.name}: max is ${p.max_points}`);
+                                return;
+                              }
+                              setScoreHint(null);
+                              setParamScores((s) => ({ ...s, [p.id]: next }));
+                            }}
+                            placeholder={p.allow_na ? "blank = N/A" : `0–${p.max_points}`}
+                          />
+                        </label>
+                      ))}
+                      {scoreHint ? <p className="field-error">{scoreHint}</p> : null}
+                    </div>
+                  </div>
+
+                  <button className="run" type="button" disabled={!canRun} onClick={onAnalyze}>
+                    {queueBusy
+                      ? intakeMode === "batch"
+                        ? `Add batch to queue (${batchFiles.length || 0})`
+                        : "Add to queue"
+                      : intakeMode === "batch"
+                        ? `Run batch (${batchFiles.length || 0})`
+                        : "Run secondary evaluation"}
+                  </button>
+
+                  {queueBusy ||
+                  (job &&
+                    job.status !== "done" &&
+                    job.status !== "error" &&
+                    job.status !== "cancelled") ? (
+                    <div className="progress" aria-live="polite">
+                      <div className="bar">
+                        <i
+                          style={{
+                            width: `${Math.round((job?.progress || batch?.progress || 0.05) * 100)}%`,
+                          }}
+                        />
+                      </div>
+                      <p>
+                        {batch
+                          ? batch.message || `Batch ${Math.round((batch.progress || 0) * 100)}%`
+                          : stageLabel || "Starting…"}
+                        {queueItems.length > 1 ? ` · ${queueItems.length} in queue` : ""}
+                      </p>
+                    </div>
+                  ) : null}
+
+                  {error ? <p className="error">{error}</p> : null}
                 </div>
-                <p>
-                  {batch
-                    ? batch.message || `Batch ${Math.round((batch.progress || 0) * 100)}%`
-                    : stageLabel || "Starting…"}
-                  {queueItems.length > 1 ? ` · ${queueItems.length} in queue` : ""}
-                </p>
               </div>
-            ) : null}
-
-            {error ? <p className="error">{error}</p> : null}
+            </div>
             </div>
 
-            <div className="side-runs">
-              <div className="card-head tight">
-                <h2>Sessions</h2>
-                <span>{sessionsTab === "queue" ? queueItems.length : runs.length}</span>
-              </div>
-              <div className="sessions-mode" role="tablist" aria-label="Sessions view">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={sessionsTab === "completed"}
-                  className={sessionsTab === "completed" ? "mode-tab active" : "mode-tab"}
-                  onClick={() => setSessionsTab("completed")}
-                >
-                  Completed{runs.length ? ` (${runs.length})` : ""}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={sessionsTab === "queue"}
-                  className={sessionsTab === "queue" ? "mode-tab active" : "mode-tab"}
-                  onClick={() => setSessionsTab("queue")}
-                >
-                  Queue{queueItems.length ? ` (${queueItems.length})` : ""}
-                </button>
-              </div>
-              {sessionsTab === "completed" ? (
-                <>
-                  {runsError ? <p className="error">{runsError}</p> : null}
-                  {runs.length === 0 && !runsError ? (
-                    <p className="empty">No completed sessions yet.</p>
-                  ) : (
-                    <ul className="run-list">
-                      {runs.map((r) => {
-                        const open = r.id === selectedRunId;
-                        const isDone = !r.status || r.status === "done";
-                        const ready =
-                          isMobile && open && viewing?.id === r.id && !!viewing.result;
-                        const loading = isMobile && open && isDone && !ready;
-                        return (
-                          <li key={r.id} className={open ? "run-list-item open" : "run-list-item"}>
-                            <div className={open ? "run-item active" : "run-item"}>
+            <div className={`side-runs intake-details${sessionsOpen ? " open" : ""}`}>
+              <button
+                type="button"
+                className="intake-details-trigger"
+                aria-expanded={sessionsOpen}
+                onClick={() => setSessionsOpen((v) => !v)}
+              >
+                <span className="intake-details-titles">
+                  <strong>Sessions</strong>
+                  <em>
+                    {sessionsTab === "queue"
+                      ? `${queueItems.length} in queue`
+                      : `${runs.length} completed`}
+                  </em>
+                </span>
+                <span className="intake-details-arrow" aria-hidden>
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none">
+                    <path
+                      d={sessionsOpen ? "M4 10l4-4 4 4" : "M4 6l4 4 4-4"}
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                </span>
+              </button>
+
+              <div className="intake-details-panel" aria-hidden={!sessionsOpen}>
+                <div className="intake-details-body sessions-fold-body">
+                  <div className="sessions-mode" role="tablist" aria-label="Sessions view">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={sessionsTab === "completed"}
+                      className={sessionsTab === "completed" ? "mode-tab active" : "mode-tab"}
+                      onClick={() => setSessionsTab("completed")}
+                    >
+                      Completed{runs.length ? ` (${runs.length})` : ""}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={sessionsTab === "queue"}
+                      className={sessionsTab === "queue" ? "mode-tab active" : "mode-tab"}
+                      onClick={() => setSessionsTab("queue")}
+                    >
+                      Queue{queueItems.length ? ` (${queueItems.length})` : ""}
+                    </button>
+                  </div>
+                  {(() => {
+                    const pageIds =
+                      sessionsTab === "completed"
+                        ? completedPageRows.map((r) => r.id)
+                        : queueItems.map((r) => r.id);
+                    const listLen =
+                      sessionsTab === "completed" ? runs.length : queueItems.length;
+                    const allSelected =
+                      pageIds.length > 0 &&
+                      pageIds.every((id) => selectedSessionIds.includes(id));
+                    const someSelected = selectedSessionIds.length > 0;
+                    return listLen > 0 ? (
+                      <div className="sessions-bulk-bar">
+                        <label className="sessions-select-all">
+                          <input
+                            type="checkbox"
+                            checked={allSelected}
+                            disabled={bulkBusy}
+                            onChange={() =>
+                              setSelectedSessionIds((cur) =>
+                                allSelected
+                                  ? cur.filter((id) => !pageIds.includes(id))
+                                  : Array.from(new Set([...cur, ...pageIds]))
+                              )
+                            }
+                          />
+                          <span>
+                            {allSelected
+                              ? sessionsTab === "completed"
+                                ? "Clear page"
+                                : "Clear"
+                              : sessionsTab === "completed"
+                                ? "Select page"
+                                : "Select all"}
+                          </span>
+                        </label>
+                        {someSelected ? (
+                          <button
+                            type="button"
+                            className="linkish danger"
+                            disabled={bulkBusy}
+                            onClick={() => deleteSelectedSessions()}
+                          >
+                            {bulkBusy
+                              ? "Deleting…"
+                              : `Delete selected (${selectedSessionIds.length})`}
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null;
+                  })()}
+                  {sessionsTab === "completed" ? (
+                    <>
+                      {runsError ? <p className="error">{runsError}</p> : null}
+                      {runs.length === 0 && !runsError ? (
+                        <p className="empty">No completed sessions yet.</p>
+                      ) : (
+                        <>
+                          <ul className="run-list">
+                            {completedPageRows.map((r) => {
+                              const open = r.id === selectedRunId;
+                              const isDone = !r.status || r.status === "done";
+                              const ready =
+                                isMobile && open && viewing?.id === r.id && !!viewing.result;
+                              const loading = isMobile && open && isDone && !ready;
+                              const checked = selectedSessionIds.includes(r.id);
+                              return (
+                                <li
+                                  key={r.id}
+                                  className={open ? "run-list-item open" : "run-list-item"}
+                                >
+                                  <div className={open ? "run-item active" : "run-item"}>
+                                    <label className="run-select">
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        disabled={bulkBusy}
+                                        onChange={() => toggleSessionSelect(r.id)}
+                                        onClick={(e) => e.stopPropagation()}
+                                        aria-label={`Select ${r.call_id || r.source_name}`}
+                                      />
+                                    </label>
+                                    <button
+                                      type="button"
+                                      className="run-item-main"
+                                      aria-expanded={open}
+                                      onClick={() => {
+                                        if (!isDone) return;
+                                        setSelectedRunId((cur) =>
+                                          cur === r.id ? null : r.id
+                                        );
+                                      }}
+                                    >
+                                      <span className="run-name">
+                                        {r.call_id || r.source_name}
+                                      </span>
+                                      {r.batch_label ||
+                                      (r.batch_id && r.batch_index && r.batch_total) ? (
+                                        <span className="run-meta run-meta-batch">
+                                          {r.batch_label ||
+                                            `Batch · ${r.batch_index}/${r.batch_total}`}
+                                        </span>
+                                      ) : null}
+                                      <span className="run-meta">
+                                        {r.classification_label || r.classification || "—"}
+                                      </span>
+                                      <span className="run-meta run-meta-scores">
+                                        QACC {r.qacc_overall ?? "—"} → AI {r.ai_overall ?? "—"}
+                                      </span>
+                                      {r.processing_label ? (
+                                        <span
+                                          className="run-meta"
+                                          title="Active processing time (excludes queue wait)"
+                                        >
+                                          {r.processing_label}
+                                        </span>
+                                      ) : null}
+                                    </button>
+                                    <IconButton
+                                      label={`Delete ${r.source_name}`}
+                                      tone="danger"
+                                      className="run-delete"
+                                      onClick={() => deleteRun(r.id, r.source_name)}
+                                    >
+                                      <TrashIcon />
+                                    </IconButton>
+                                  </div>
+                                  {ready ? (
+                                    <div className="run-accordion" ref={accordionRef}>
+                                      {reportNode}
+                                    </div>
+                                  ) : loading ? (
+                                    <div
+                                      className="run-accordion run-accordion-loading"
+                                      ref={accordionRef}
+                                    >
+                                      <div className="skeleton-report" aria-busy="true" aria-label="Loading report" />
+                                      <div className="skeleton-report-line" />
+                                      <div className="skeleton-report-line short" />
+                                    </div>
+                                  ) : null}
+                                </li>
+                              );
+                            })}
+                          </ul>
+                          <div className="sessions-pager">
+                            <span className="sessions-pager-meta">
+                              {sessionsFrom}–{sessionsTo} of {runs.length}
+                            </span>
+                            <div className="sessions-pager-actions">
+                              <label className="sessions-pager-size">
+                                <span>Per page</span>
+                                <input
+                                  type="number"
+                                  className="sessions-pager-size-input"
+                                  min={SESSIONS_MIN_PAGE_SIZE}
+                                  max={SESSIONS_MAX_PAGE_SIZE}
+                                  step={1}
+                                  value={sessionsPageSizeDraft}
+                                  onChange={(e) =>
+                                    setSessionsPageSizeDraft(e.target.value)
+                                  }
+                                  onBlur={() =>
+                                    applySessionsPageSize(sessionsPageSizeDraft)
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") e.currentTarget.blur();
+                                  }}
+                                  aria-label="Sessions per page"
+                                />
+                              </label>
                               <button
                                 type="button"
-                                className="run-item-main"
-                                aria-expanded={open}
-                                onClick={() => {
-                                  if (!isDone) return;
-                                  setSelectedRunId((cur) => (cur === r.id ? null : r.id));
-                                }}
+                                className="btn-secondary sessions-pager-btn"
+                                disabled={sessionsSafePage <= 1}
+                                onClick={() =>
+                                  setSessionsPage((p) => Math.max(1, p - 1))
+                                }
                               >
-                                <span className="run-name">{r.call_id || r.source_name}</span>
-                                {r.batch_label || (r.batch_id && r.batch_index && r.batch_total) ? (
-                                  <span className="run-meta run-meta-batch">
-                                    {r.batch_label ||
-                                      `Batch · ${r.batch_index}/${r.batch_total}`}
-                                  </span>
-                                ) : null}
-                                <span className="run-meta">
-                                  {r.classification_label || r.classification || "—"}
-                                </span>
-                                <span className="run-meta run-meta-scores">
-                                  QACC {r.qacc_overall ?? "—"} → AI {r.ai_overall ?? "—"}
-                                </span>
+                                Prev
                               </button>
-                              <IconButton
-                                label={`Delete ${r.source_name}`}
-                                tone="danger"
-                                className="run-delete"
-                                onClick={() => deleteRun(r.id, r.source_name)}
-                              >
-                                <TrashIcon />
-                              </IconButton>
-                            </div>
-                            {ready ? (
-                              <div className="run-accordion" ref={accordionRef}>
-                                {reportNode}
-                              </div>
-                            ) : loading ? (
-                              <div className="run-accordion run-accordion-loading" ref={accordionRef}>
-                                <p className="muted">Loading session results…</p>
-                              </div>
-                            ) : null}
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
-                </>
-              ) : (
-                <>
-                  {queueItems.length === 0 ? (
-                    <p className="empty">Queue is empty.</p>
-                  ) : (
-                    <ul className="run-list">
-                      {queueItems.map((r) => {
-                        const active = job?.id === r.id;
-                        const stageText =
-                          r.status === "running"
-                            ? STAGES[r.stage || ""] || r.message || "Running"
-                            : r.queue_position
-                              ? `Queued · #${r.queue_position}`
-                              : r.message || "Queued";
-                        return (
-                          <li key={r.id} className="run-list-item">
-                            <div className={active ? "run-item active" : "run-item"}>
+                              <label className="sessions-pager-page">
+                                <input
+                                  type="number"
+                                  className="sessions-pager-page-input"
+                                  min={1}
+                                  max={sessionsTotalPages}
+                                  step={1}
+                                  value={sessionsPageDraft}
+                                  onChange={(e) =>
+                                    setSessionsPageDraft(e.target.value)
+                                  }
+                                  onBlur={() =>
+                                    applySessionsPageJump(
+                                      sessionsPageDraft,
+                                      sessionsTotalPages
+                                    )
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") e.currentTarget.blur();
+                                  }}
+                                  aria-label="Go to page"
+                                />
+                                <span>/ {sessionsTotalPages}</span>
+                              </label>
                               <button
                                 type="button"
-                                className="run-item-main"
-                                onClick={() => {
-                                  setSelectedRunId(null);
-                                  setSelectedRun(null);
-                                  setJob({
-                                    id: r.id,
-                                    status: r.status || "queued",
-                                    stage: r.stage,
-                                    progress: r.progress,
-                                    message: r.message,
-                                    source_name: r.source_name,
-                                    call_id: r.call_id,
-                                  });
-                                  setBusy(true);
-                                }}
+                                className="btn-secondary sessions-pager-btn"
+                                disabled={sessionsSafePage >= sessionsTotalPages}
+                                onClick={() =>
+                                  setSessionsPage((p) =>
+                                    Math.min(sessionsTotalPages, p + 1)
+                                  )
+                                }
                               >
-                                <span className="run-name">{r.call_id || r.source_name}</span>
-                                {r.batch_label || (r.batch_id && r.batch_index && r.batch_total) ? (
-                                  <span className="run-meta run-meta-batch">
-                                    {r.batch_label ||
-                                      `Batch · ${r.batch_index}/${r.batch_total}`}
-                                  </span>
-                                ) : null}
-                                <span className="run-meta">{stageText}</span>
-                                <span className="run-meta run-meta-scores">
-                                  QACC {r.qacc_overall ?? "—"} → AI {r.ai_overall ?? "—"}
-                                </span>
+                                Next
                               </button>
-                              <IconButton
-                                label={`Remove ${r.source_name} from queue`}
-                                tone="danger"
-                                className="run-delete"
-                                onClick={() => deleteRun(r.id, r.source_name, { fromQueue: true })}
-                              >
-                                <TrashIcon />
-                              </IconButton>
                             </div>
-                          </li>
-                        );
-                      })}
-                    </ul>
+                          </div>
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      {queueItems.length === 0 ? (
+                        <p className="empty">Queue is clear — nothing waiting.</p>
+                      ) : (
+                        <ul className="run-list">
+                          {queueItems.map((r) => {
+                            const active = job?.id === r.id;
+                            const checked = selectedSessionIds.includes(r.id);
+                            const stageText =
+                              r.status === "running"
+                                ? STAGES[r.stage || ""] || r.message || "Running"
+                                : r.queue_position
+                                  ? `Queued · #${r.queue_position}`
+                                  : r.message || "Queued";
+                            return (
+                              <li key={r.id} className="run-list-item">
+                                <div className={active ? "run-item active" : "run-item"}>
+                                  <label className="run-select">
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      disabled={bulkBusy}
+                                      onChange={() => toggleSessionSelect(r.id)}
+                                      onClick={(e) => e.stopPropagation()}
+                                      aria-label={`Select ${r.call_id || r.source_name}`}
+                                    />
+                                  </label>
+                                  <button
+                                    type="button"
+                                    className="run-item-main"
+                                    onClick={() => {
+                                      setSelectedRunId(null);
+                                      setSelectedRun(null);
+                                      setJob({
+                                        id: r.id,
+                                        status: r.status || "queued",
+                                        stage: r.stage,
+                                        progress: r.progress,
+                                        message: r.message,
+                                        source_name: r.source_name,
+                                        call_id: r.call_id,
+                                      });
+                                      setBusy(true);
+                                    }}
+                                  >
+                                    <span className="run-name">
+                                      {r.call_id || r.source_name}
+                                    </span>
+                                    {r.batch_label ||
+                                    (r.batch_id && r.batch_index && r.batch_total) ? (
+                                      <span className="run-meta run-meta-batch">
+                                        {r.batch_label ||
+                                          `Batch · ${r.batch_index}/${r.batch_total}`}
+                                      </span>
+                                    ) : null}
+                                    <span className="run-meta">{stageText}</span>
+                                    <span className="run-meta run-meta-scores">
+                                      QACC {r.qacc_overall ?? "—"} → AI {r.ai_overall ?? "—"}
+                                    </span>
+                                  </button>
+                                  <IconButton
+                                    label={`Remove ${r.source_name} from queue`}
+                                    tone="danger"
+                                    className="run-delete"
+                                    onClick={() =>
+                                      deleteRun(r.id, r.source_name, { fromQueue: true })
+                                    }
+                                  >
+                                    <TrashIcon />
+                                  </IconButton>
+                                </div>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </>
                   )}
-                </>
-              )}
+                </div>
+              </div>
             </div>
           </aside>
 
@@ -1394,7 +1830,7 @@ export default function App() {
               {batch && (batch.items?.length || batch.total) ? (
                 <section className="card batch-progress-card">
                   <div className="card-head">
-                    <h2>Batch sample</h2>
+                    <h2>Batch</h2>
                     <span>
                       {batch.completed ?? 0}/{batch.total ?? batch.job_ids?.length ?? 0} ·{" "}
                       {batch.status}
@@ -1433,20 +1869,15 @@ export default function App() {
                       </li>
                     ))}
                   </ul>
-                  <p className="hint">Calls run sequentially. Open a completed row to review.</p>
                 </section>
               ) : null}
 
               {!isMobile && reportNode
                 ? reportNode
                 : !isMobile && !batch ? (
-                    <section className="card empty-state">
-                      <p className="eyebrow">Ready when you are</p>
-                      <h2>Select or run a re-evaluation</h2>
-                      <p>
-                        Upload one QACC-selected call, or switch to Batch sample for a multi-file
-                        package with an optional CSV/JSON manifest. Models are set in Settings.
-                      </p>
+                    <section className="card empty-state reveal">
+                      <h2>No session selected</h2>
+                      <p>Upload a call or open one from All calls.</p>
                     </section>
                   ) : null}
             </div>
@@ -1454,5 +1885,15 @@ export default function App() {
         </div>
       )}
     </Layout>
+      <ConfirmDialog
+        open={!!deleteConfirm}
+        title={deleteDialogCopy.title}
+        message={deleteDialogCopy.message}
+        confirmLabel={deleteDialogCopy.confirmLabel}
+        busy={deleteBusy}
+        onCancel={cancelDeleteConfirm}
+        onConfirm={() => void executeDeleteConfirm()}
+      />
+  </>
   );
 }

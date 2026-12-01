@@ -46,7 +46,7 @@ const MOBILE_TABS: {
   Icon: () => ReactElement;
 }[] = [
   { id: "dashboard", label: "MIS", title: "MIS overview", Icon: IconOverview },
-  { id: "analyze", label: "Evaluate", title: "Re-evaluate a call", Icon: IconAnalyze },
+  { id: "analyze", label: "Re-evaluate", title: "Re-evaluate a call", Icon: IconAnalyze },
   { id: "settings", label: "Settings", title: "Pipeline settings", Icon: IconSettings },
 ];
 
@@ -54,10 +54,11 @@ export default function Layout({ tab, onTab, apiOk, children }: Props) {
   const [collapsed, setCollapsed] = useState(false);
 
   const titles: Record<Tab, { eyebrow: string; title: string }> = {
-    dashboard: { eyebrow: "Bank Alfalah · Quality assurance", title: "QACE re-evaluation overview" },
-    analyze: { eyebrow: "Bank Alfalah · Secondary evaluation", title: "Re-evaluate a call" },
-    settings: { eyebrow: "Configuration · temporary", title: "Pipeline settings" },
+    dashboard: { eyebrow: "Overview", title: "MIS" },
+    analyze: { eyebrow: "Workspace", title: "Re-evaluate" },
+    settings: { eyebrow: "System", title: "Settings" },
   };
+  const quietHeading = tab === "dashboard";
 
   const apiLabel = apiOk ? "API connected" : apiOk === false ? "API offline" : "Checking…";
   const apiDotClass =
@@ -79,9 +80,8 @@ export default function Layout({ tab, onTab, apiOk, children }: Props) {
             <div>
               <div className="brand-row">
                 <strong className="brand-name">QACE</strong>
-                <span className="pill">Secondary</span>
               </div>
-              <p className="brand-sub">Bank Alfalah · Call re-evaluation</p>
+              <p className="brand-sub">Bank Alfalah</p>
             </div>
           ) : null}
         </div>
@@ -97,7 +97,7 @@ export default function Layout({ tab, onTab, apiOk, children }: Props) {
             <span className="nav-ico">
               <IconOverview />
             </span>
-            {!collapsed ? <span className="nav-label">Executive MIS</span> : null}
+            {!collapsed ? <span className="nav-label">MIS</span> : null}
           </button>
           <button
             type="button"
@@ -132,7 +132,7 @@ export default function Layout({ tab, onTab, apiOk, children }: Props) {
                 <span className={apiDotClass} />
                 <span>{apiLabel}</span>
               </div>
-              <div className="env-meta">Bank Alfalah · QACE criteria v1.0</div>
+              <div className="env-meta">Bank Alfalah · QACE</div>
             </div>
           ) : (
             <span
@@ -145,8 +145,18 @@ export default function Layout({ tab, onTab, apiOk, children }: Props) {
             className="collapse-btn"
             onClick={() => setCollapsed((c) => !c)}
             aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+            title={collapsed ? "Expand" : "Collapse"}
           >
-            {collapsed ? "»" : "« Collapse"}
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden>
+              <path
+                d={collapsed ? "M6 3l5 5-5 5" : "M10 3L5 8l5 5"}
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+            {!collapsed ? <span>Collapse</span> : null}
           </button>
         </div>
       </aside>
@@ -187,9 +197,13 @@ export default function Layout({ tab, onTab, apiOk, children }: Props) {
               ))}
             </nav>
           </div>
-          <div className="workspace-heading">
+          <div className={`workspace-heading${quietHeading ? " quiet" : ""}`}>
             <p className="eyebrow">{titles[tab].eyebrow}</p>
-            <h1 className="workspace-title">{titles[tab].title}</h1>
+            {!quietHeading ? (
+              <h1 className="workspace-title">{titles[tab].title}</h1>
+            ) : (
+              <h1 className="workspace-title visually-hidden">{titles[tab].title}</h1>
+            )}
           </div>
         </header>
         <main className="main">{children}</main>

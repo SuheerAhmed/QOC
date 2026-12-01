@@ -8,32 +8,28 @@ env/
 .env
 .env.local
 
-# Pipeline I/O
+# Pipeline I/O (UI uses uploads/; caches are local)
 input/**
 !input/.gitkeep
 output/**
 !output/.gitkeep
-Recordings/
-stt_output/
-stt_moss/
-stt_wav2vec2/
-stt_gemma/
-llm_output/
 uploads/
 runs/
 batches/
+stt_output/
+llm_output/
 stt_cache/
 llm_cache/
 score_cache/
+logs/
 frontend/node_modules/
 frontend/dist/
 
-# Local HF / MOSS weights (keep folder READMEs only — never push weights)
+# Local weights (keep folder READMEs only — never push weights)
 models/**
 !models/README.md
 !models/**/
 !models/**/README.md
-# Belt-and-suspenders: ignore common large weight/artifacts even if rules change
 models/**/*.safetensors
 models/**/*.bin
 models/**/*.gguf
@@ -48,12 +44,20 @@ models/**/*.tar
 models/**/*.tar.gz
 models/**/*.7z
 
-# MOSS vendored upstream: keep source, ignore its local venv / caches
-third_party/MOSS-Transcribe-Diarize/.venv/
-third_party/MOSS-Transcribe-Diarize/**/__pycache__/
-
 # Optional local caches if you set HF_HOME / TORCH_HOME under the repo
 .cache/
+
+# Bundled Ollama runtime (copy whole ollama\ folder to production — too large for git)
+ollama/ollama.exe
+ollama/ollama app.exe
+ollama/lib/
+ollama/models/
+ollama/ollama.pid
+ollama/ollama-serve.log
+ollama/ollama-serve.err.log
+ollama/*.log
+!ollama/README.md
+!ollama/*.ps1
 
 # Python / tooling
 __pycache__/

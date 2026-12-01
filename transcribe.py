@@ -1,28 +1,14 @@
-"""Urdu call pipeline: transcript → local LLM correction.
+"""Urdu call STT helpers used by the FastAPI UI pipeline.
 
-Drop recordings into ./input and run:
-  python transcribe.py              # full pipeline (stages from .env / defaults)
-  python transcribe.py --transcript # STT only (OpenAI Whisper / faster-whisper)
-  python transcribe.py --engine wav2vec2 --transcript
-  python transcribe.py --engine moss --transcript   # MOSS diarize → ./stt_moss/
-  python transcribe.py --engine gemma --transcript  # Gemma 4 E2B-IT → ./stt_gemma/
-  python transcribe.py --llm        # correct existing transcripts only
-  python transcribe.py --scrub      # rule-based text hygiene on existing STT JSON
-  python transcribe.py --transcript --llm
-  python transcribe.py --watch
+Production path (UI): upload → Whisper large-v3 (models/whisper-large-v3) →
+local Qwen3.8 27B (Ollama) correction + QACE scoring.
 
-Stereo Whisper: left = Agent, right = Customer (separate mono ASR).
-MOSS: full-mix diarize (S01→Agent, S02→Customer). Code: third_party/; weights: models/.
-Settings: ./.env
+Optional CLI (legacy):
+  python transcribe.py --transcript --force
+  python transcribe.py --llm --force
 
-Outputs:
-  stt_output/transcripts/<name>.txt / .json     ← Whisper large-v3 (raw input/)
-  stt_moss/transcripts/<name>.txt / .json       ← MOSS-Transcribe-Diarize
-  stt_wav2vec2/transcripts/<name>.txt / .json   ← wav2vec2 Urdu
-  stt_gemma/transcripts/<name>.txt / .json      ← Gemma 4 E2B-IT (local audio ASR)
-  stt_output/summary.xlsx
-  llm_output/transcripts/<name>.txt / .json     ← dialogue LLM + digit recovery
-  output/whisper-urdu-ct2/...                   ← only if WHISPER_MODEL is Urdu CT2
+Stereo Whisper: left = Agent, right = Customer. Settings: ./.env
+Outputs: stt_output/ · llm_output/
 """
 import argparse
 import json
@@ -71,19 +57,12 @@ import numpy as np
 import pandas as pd
 import torch
 from tqdm import tqdm
-from transformers import Wav2Vec2ForCTC, Wav2Vec2Processor
 
-WHISPER_MODEL = _env("WHISPER_MODEL", "large-v3")
+WHISPER_MODEL = _env("WHISPER_MODEL", "models/whisper-large-v3")
 WAV2VEC2_MODEL = _env("WAV2VEC2_MODEL", "kingabzpro/wav2vec2-large-xls-r-300m-Urdu")
 LLM_ENABLED_DEFAULT = _env_bool("LLM_ENABLED", True)
 LLM_BACKEND = _env("LLM_BACKEND", "ollama")  # ollama | openrouter | openai
-# ollama: qwen3.8:27b-iq4xs  |  openrouter: qwen/qwen3.8-27b
-LLM_MODEL = _env(
-    "LLM_MODEL",
-    "qwen/qwen3.8-27b"
-    if LLM_BACKEND == "openrouter"
-    else "qwen3.8:27b-iq4xs",
-)
+LLM_MODEL = _env("LLM_MODEL", "qwen3.8:27b-iq4xs")
 OLLAMA_HOST = _env("OLLAMA_HOST", "http://127.0.0.1:11434")
 SR = _env_int("SAMPLE_RATE", 16000)
 MAX_SEG_S = _env_float("MAX_SEG_S", 20.0)  # Whisper hard limit is 30 s
@@ -424,18 +403,24 @@ class WhisperTranscriber:
         from faster_whisper import BatchedInferencePipeline, WhisperModel
 
         # faster-whisper uses CTranslate2 checkpoints. Map the old Transformers id
-        # so existing .env files continue to work.
+        # so existing .env files continue to work. Local folders (e.g. models/whisper-large-v3)
+        # are resolved against the project root for offline / production deploys.
         model_name = {
             "openai/whisper-large-v3": "large-v3",
             "openai/whisper-large-v3-turbo": "turbo",
         }.get(model_id, model_id)
+        local = Path(model_name)
+        if not local.is_absolute():
+            local = ROOT / local
+        if local.is_dir():
+            model_name = str(local.resolve())
         self.batch_size = batch_size
         self.beam_size = beam_size
         self.initial_prompt = (WHISPER_INITIAL_PROMPT or "").strip() or None
         self.retry_prompt = (WHISPER_RETRY_PROMPT or "").strip() or None
         # INT8 Urdu CT2 checkpoints (e.g. kingabzpro/...-urdu-ct2) need int8_float16 on GPU.
         default_compute = "float16" if DEVICE == "cuda" else "int8"
-        if "int8" in model_name or model_name.endswith("-ct2"):
+        if "int8" in str(model_name) or str(model_name).endswith("-ct2"):
             default_compute = "int8_float16" if DEVICE == "cuda" else "int8"
         compute_type = _env("WHISPER_COMPUTE_TYPE", default_compute)
         self.model = WhisperModel(
@@ -707,6 +692,8 @@ class WhisperTranscriber:
 
 class Wav2Vec2Transcriber:
     def __init__(self, use_lm: bool, beam_width: int):
+        from transformers import Wav2Vec2ForCTC, Wav2Vec2Processor
+
         self.beam_width = beam_width
         self.lm_processor = None
         if use_lm:
@@ -1521,21 +1508,17 @@ def resolve_stages(args) -> dict[str, bool]:
 
 
 def run_batch(asr, args, keywords: list[str]) -> int:
-    engine = (getattr(args, "engine", None) or "whisper").strip().lower()
     files = pending_files(args.force)
     tqdm.write(f"STT source: {INPUT_DIR} → {TXT_DIR}")
     for path in tqdm(files, desc="Transcript", unit="file"):
         try:
-            if engine == "moss":
-                process_file_moss(path, asr, keywords)
-            else:
-                process_file(
-                    path,
-                    asr,
-                    args.top_db,
-                    keywords,
-                    swap_channels=args.swap_channels,
-                )
+            process_file(
+                path,
+                asr,
+                args.top_db,
+                keywords,
+                swap_channels=args.swap_channels,
+            )
         except Exception as exc:
             tqdm.write(f"[error] {path.stem}: {exc}")
     if files:
@@ -1582,19 +1565,7 @@ def run_pipeline(args, stages: dict[str, bool]) -> None:
     )
 
     if stages["transcript"]:
-        if args.engine == "moss":
-            from moss_asr import MossTranscriber
-
-            asr = MossTranscriber(model_id=args.model if args.model != WHISPER_MODEL else None)
-        elif args.engine == "gemma":
-            from gemma_asr import GemmaTranscriber, resolve_gemma_model_id
-
-            gemma_id = args.model if args.model != WHISPER_MODEL else resolve_gemma_model_id()
-            asr = GemmaTranscriber(model_id=gemma_id)
-        elif args.engine == "whisper":
-            asr = WhisperTranscriber(args.model, args.batch_size, args.beams)
-        else:
-            asr = Wav2Vec2Transcriber(use_lm=not args.no_lm, beam_width=args.beam_width)
+        asr = WhisperTranscriber(args.model, args.batch_size, args.beams)
         n = run_batch(asr, args, keywords)
         if n == 0:
             print(f"No new recordings for transcript in {INPUT_DIR} (use --force)")
@@ -1617,25 +1588,23 @@ def main():
                     help="rule-based ASR text scrub on existing JSON, then rebuild turns/.txt")
     # Stage selectors (if any set → only those; if none → full defaults from .env)
     ap.add_argument("--transcript", dest="stage_transcript", action="store_true",
-                    help="stage: Whisper/wav2vec2/moss STT")
+                    help="stage: Whisper STT")
     ap.add_argument("--llm", dest="stage_llm", action="store_true",
                     help="stage: dialogue LLM + digit recovery → ./llm_output/")
     ap.add_argument(
         "--engine",
-        choices=["whisper", "wav2vec2", "moss", "gemma"],
+        choices=["whisper"],
         default="whisper",
-        help="ASR: whisper → stt_output/; wav2vec2 → stt_wav2vec2/; moss → stt_moss/; gemma → stt_gemma/",
+        help="ASR engine (production: whisper → stt_output/)",
     )
-    ap.add_argument("--model", default=WHISPER_MODEL, help="Whisper model id or fine-tuned checkpoint folder")
+    ap.add_argument("--model", default=WHISPER_MODEL, help="Whisper model id or local CT2 folder")
     ap.add_argument("--batch-size", type=int, default=BATCH_SIZE_DEFAULT, help="Whisper segments per GPU batch")
     ap.add_argument("--beams", type=int, default=BEAMS_DEFAULT, help="Whisper beam search width")
-    ap.add_argument("--no-lm", action="store_true", help="wav2vec2: greedy decoding instead of the 5-gram LM")
-    ap.add_argument("--beam-width", type=int, default=100, help="wav2vec2: KenLM beam width")
     ap.add_argument("--top-db", type=float, default=TOP_DB_DEFAULT, help="silence threshold; raise for noisy recordings")
     ap.add_argument("--swap-channels", action="store_true",
                     help="swap L/R if your layout is reversed (default: left=Agent, right=Customer)")
     ap.add_argument("--llm-model", default=LLM_MODEL,
-                    help="LLM model id (ollama: qwen3.8:27b-iq4xs | openrouter: qwen/qwen3.8-27b)")
+                    help="LLM model id (ollama: qwen3.8:27b-iq4xs)")
     args = ap.parse_args()
 
     INPUT_DIR.mkdir(exist_ok=True)

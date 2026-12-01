@@ -6,6 +6,7 @@ export type ManifestRow = {
   filename: string;
   call_id: string;
   officer_id: string;
+  officer_name: string;
   call_category: string;
   qacc_overall: number;
   qacc_scores: Record<string, number | null>;
@@ -16,11 +17,6 @@ function templateFor(
   templates: CriteriaTemplate[]
 ): CriteriaTemplate | undefined {
   return templates.find((t) => t.category === category);
-}
-
-function requiredParamIds(tmpl: CriteriaTemplate | undefined): string[] {
-  if (!tmpl) return [];
-  return tmpl.parameters.filter((p) => !p.allow_na).map((p) => p.id);
 }
 
 function parseOverall(raw: unknown): number | null {
@@ -150,11 +146,13 @@ function validateRowContent(
   const errs: string[] = [];
   const callId = String(row.call_id || "").trim();
   const officer = String(row.officer_id || "").trim();
+  const officerName = String(row.officer_name || "").trim();
   const category = String(row.call_category || "").trim().toLowerCase();
   const overall = parseOverall(row.qacc_overall);
 
   if (!callId) errs.push(`${label}: call_id is required`);
   if (!officer) errs.push(`${label}: officer_id is required`);
+  if (!officerName) errs.push(`${label}: officer_name is required`);
   if (!category) errs.push(`${label}: call_category is required`);
   else if (!CATEGORIES.has(category)) {
     errs.push(
@@ -222,6 +220,7 @@ export function validateBatchManifest(
 /** Defaults form complete enough to run batch without a manifest. */
 export function validateBatchDefaults(
   officerId: string,
+  officerName: string,
   callCategory: string,
   qaccOverall: string,
   paramScores: Record<string, string>,
@@ -229,6 +228,7 @@ export function validateBatchDefaults(
 ): { ok: boolean; errors: string[] } {
   const errors: string[] = [];
   if (!officerId.trim()) errors.push("Officer ID is required");
+  if (!officerName.trim()) errors.push("Officer name is required");
   if (!CATEGORIES.has(callCategory)) errors.push("Call category is required");
   const overall = parseOverall(qaccOverall);
   if (overall === null) errors.push("Overall QACC score (0–100) is required");

@@ -17,21 +17,29 @@ import {
   ZAxis,
 } from "recharts";
 
+/** Token-aligned hex palette (matches index.css :root; SVG needs resolved colors). */
+const AXIS = "#8590a6"; // --axis / --ink-400
+const GRID = "#eceef2"; // --grid / --ink-100
+const QACC = "#b0b7c6"; // --ink-300
+const AI = "#283044"; // --ink-800
+const BAR = "#d41f1c"; // --brand-600
+export const DONUT = [
+  "#283044", // ink-800
+  "#d41f1c", // brand-600
+  "#64708a", // ink-500
+  "#2a78d6", // accent-2
+  "#b45309", // warn
+  "#b0b7c6", // ink-300
+];
+
 const tooltipStyle = {
   background: "#ffffff",
-  border: "1px solid #e2e5ec",
+  border: "1px solid #eceef2",
   borderRadius: 10,
-  color: "#1a2030",
+  color: "#283044",
   fontSize: 12,
-  boxShadow: "0 8px 20px rgba(15, 23, 42, 0.08)",
+  boxShadow: "0 1px 2px rgba(16, 24, 40, 0.04), 0 1px 3px rgba(16, 24, 40, 0.06)",
 };
-
-const AXIS = "#6b7280";
-const GRID = "#eef0f4";
-const QACC = "#9aa3b5";
-const AI = "#1f2a44";
-const BAR = "#3d4f6f";
-export const DONUT = ["#1f2a44", "#4a5568", "#6b7280", "#94a3b8", "#b8c0cc", "#cbd5e1"];
 
 function useChartReady() {
   const [ready, setReady] = useState(false);
@@ -51,6 +59,9 @@ export function DualScoreChart({
 }: {
   data: { name: string; fullName: string; qacc: number; ai: number }[];
 }) {
+  const { ready, motion } = useChartReady();
+  if (!ready) return <div style={{ height: 240 }} />;
+
   return (
     <ResponsiveContainer width="100%" height={240}>
       <BarChart data={data} margin={{ top: 8, right: 8, left: 0, bottom: 4 }} barGap={2} barCategoryGap="18%">
@@ -85,7 +96,9 @@ export function DualScoreChart({
           fill={QACC}
           radius={[4, 4, 0, 0]}
           maxBarSize={18}
-          isAnimationActive={false}
+          isAnimationActive={motion}
+          animationDuration={650}
+          animationBegin={40}
         />
         <Bar
           dataKey="ai"
@@ -93,7 +106,9 @@ export function DualScoreChart({
           fill={AI}
           radius={[4, 4, 0, 0]}
           maxBarSize={18}
-          isAnimationActive={false}
+          isAnimationActive={motion}
+          animationDuration={650}
+          animationBegin={120}
         />
       </BarChart>
     </ResponsiveContainer>
@@ -107,6 +122,9 @@ export function MetricBarChart({
   data: { name: string; value: number; fullName?: string }[];
   color?: string;
 }) {
+  const { ready, motion } = useChartReady();
+  if (!ready) return <div style={{ height: 220 }} />;
+
   return (
     <ResponsiveContainer width="100%" height={220}>
       <BarChart data={data} margin={{ top: 8, right: 8, left: 0, bottom: 8 }}>
@@ -139,7 +157,9 @@ export function MetricBarChart({
           radius={[6, 6, 0, 0]}
           fill={color}
           maxBarSize={40}
-          isAnimationActive={false}
+          isAnimationActive={motion}
+          animationDuration={650}
+          animationBegin={60}
         />
       </BarChart>
     </ResponsiveContainer>
@@ -193,6 +213,9 @@ export function ScoreScatterChart({
 }: {
   data: { qacc: number; ai: number; label: string; delta: number }[];
 }) {
+  const { ready, motion } = useChartReady();
+  if (!ready) return <div style={{ height: 260 }} />;
+
   return (
     <ResponsiveContainer width="100%" height={260}>
       <ScatterChart margin={{ top: 12, right: 16, bottom: 8, left: 0 }}>
@@ -205,7 +228,13 @@ export function ScoreScatterChart({
           tick={{ fill: AXIS, fontSize: 11 }}
           axisLine={false}
           tickLine={false}
-          label={{ value: "QACC", position: "insideBottom", offset: -2, fill: AXIS, fontSize: 11 }}
+          label={{
+            value: "QACC",
+            position: "insideBottom",
+            offset: -2,
+            fill: AXIS,
+            fontSize: 11,
+          }}
         />
         <YAxis
           type="number"
@@ -216,7 +245,13 @@ export function ScoreScatterChart({
           axisLine={false}
           tickLine={false}
           width={36}
-          label={{ value: "AI", angle: -90, position: "insideLeft", fill: AXIS, fontSize: 11 }}
+          label={{
+            value: "AI",
+            angle: -90,
+            position: "insideLeft",
+            fill: AXIS,
+            fontSize: 11,
+          }}
         />
         <ZAxis range={[60, 60]} />
         <ReferenceLine
@@ -224,7 +259,7 @@ export function ScoreScatterChart({
             { x: 0, y: 0 },
             { x: 100, y: 100 },
           ]}
-          stroke="#cbd5e1"
+          stroke="#d5d9e2"
           strokeDasharray="4 4"
         />
         <Tooltip
@@ -251,7 +286,7 @@ export function ScoreScatterChart({
             );
           }}
         />
-        <Scatter data={data} fill={AI} isAnimationActive={false} />
+        <Scatter data={data} fill={AI} isAnimationActive={motion} animationDuration={600} />
       </ScatterChart>
     </ResponsiveContainer>
   );
@@ -262,10 +297,12 @@ export function DimensionBars({
 }: {
   dims: { name: string; value: number }[];
 }) {
+  const { ready, motion } = useChartReady();
   const rows = dims.map((d) => ({
     ...d,
     short: d.name.length > 18 ? `${d.name.slice(0, 17)}…` : d.name,
   }));
+  if (!ready) return <div style={{ height: Math.max(180, rows.length * 36) }} />;
 
   return (
     <ResponsiveContainer width="100%" height={Math.max(180, rows.length * 36)}>
@@ -288,7 +325,14 @@ export function DimensionBars({
             return row?.name || "";
           }}
         />
-        <Bar dataKey="value" fill={BAR} radius={[0, 5, 5, 0]} maxBarSize={12} isAnimationActive={false}>
+        <Bar
+          dataKey="value"
+          fill={BAR}
+          radius={[0, 5, 5, 0]}
+          maxBarSize={12}
+          isAnimationActive={motion}
+          animationDuration={600}
+        >
           {rows.map((_, i) => (
             <Cell key={i} fill={DONUT[i % DONUT.length]} />
           ))}

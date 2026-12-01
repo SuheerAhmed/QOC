@@ -1,4 +1,19 @@
-import type { Option } from "./types";
+import { useEffect, useMemo, useRef, useState } from "react";
+import ConfirmDialog from "./ConfirmDialog";
+import type { CriteriaParam, CriteriaTemplate, Option } from "./types";
+
+/** Demo lock — only these pipeline models are selectable. */
+export const LOCKED_STT_ID = "whisper";
+export const LOCKED_LLM_ID = "qwen3.8:27b-iq4xs";
+
+type ReviewResult = {
+  status: "clear" | "needs_work" | "uncertain" | string;
+  ok_to_save?: boolean;
+  issues?: string[];
+  questions?: string[];
+  suggested_rule?: string;
+  source?: string;
+};
 
 type Props = {
   sttOptions: Option[];
@@ -6,10 +21,56 @@ type Props = {
   stt: string;
   llm: string;
   forceStt: boolean;
+  templates: CriteriaTemplate[];
   onStt: (id: string) => void;
   onLlm: (id: string) => void;
   onForceStt: (v: boolean) => void;
+  onCriteriaChanged: () => void | Promise<void>;
 };
+
+function LockIcon() {
+  return (
+    <svg
+      className="model-option-lock-icon"
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden
+    >
+      <path
+        d="M7 11V8a5 5 0 0 1 10 0v3M6 11h12v10H6V11Z"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+type Draft = {
+  name: string;
+  rule: string;
+  max_points: string;
+  allow_na: boolean;
+};
+
+const emptyDraft = (): Draft => ({
+  name: "",
+  rule: "",
+  max_points: "10",
+  allow_na: false,
+});
+
+function draftFromParam(p: CriteriaParam): Draft {
+  return {
+    name: p.name,
+    rule: p.rule,
+    max_points: String(p.max_points),
+    allow_na: !!p.allow_na,
+  };
+}
 
 export default function Settings({
   sttOptions,
@@ -17,112 +78,618 @@ export default function Settings({
   stt,
   llm,
   forceStt,
+  templates,
   onStt,
   onLlm,
   onForceStt,
+  onCriteriaChanged,
 }: Props) {
   const sttMeta = sttOptions.find((o) => o.id === stt);
   const llmMeta = llmOptions.find((o) => o.id === llm);
 
+  const categories = useMemo(
+    () =>
+      templates.length
+        ? templates
+        : [
+            { category: "inbound", label: "Inbound", version: "", parameters: [] },
+            { category: "outbound", label: "Outbound", version: "", parameters: [] },
+            {
+              category: "online_authorization",
+              label: "Online authorization",
+              version: "",
+              parameters: [],
+            },
+          ],
+    [templates]
+  );
+
+  const [cat, setCat] = useState(categories[0]?.category || "inbound");
+  const active = categories.find((t) => t.category === cat) || categories[0];
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [draft, setDraft] = useState<Draft>(emptyDraft());
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [review, setReview] = useState<ReviewResult | null>(null);
+  const [reviewBusy, setReviewBusy] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<CriteriaParam | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const formRef = useRef<HTMLDivElement | null>(null);
+  type PanelKey = "stt" | "llm" | "cache" | "criteria";
+  const [openPanels, setOpenPanels] = useState<Record<PanelKey, boolean>>({
+    stt: true,
+    llm: false,
+    cache: false,
+    criteria: false,
+  });
+
+  useEffect(() => {
+    if (!categories.some((t) => t.category === cat) && categories[0]) {
+      setCat(categories[0].category);
+    }
+  }, [categories, cat]);
+
+  useEffect(() => {
+    if (!(adding || editingId)) return;
+    // Keep the inline form in view — it opens under the row, not at page bottom.
+    const t = window.setTimeout(() => {
+      formRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }, 50);
+    return () => window.clearTimeout(t);
+  }, [adding, editingId]);
+
+  function startAdd() {
+    setAdding(true);
+    setEditingId(null);
+    setDraft(emptyDraft());
+    setErr(null);
+    setMsg(null);
+    setReview(null);
+  }
+
+  function startEdit(p: CriteriaParam) {
+    setAdding(false);
+    setEditingId(p.id);
+    setDraft(draftFromParam(p));
+    setErr(null);
+    setMsg(null);
+    setReview(null);
+  }
+
+  function cancelForm() {
+    setAdding(false);
+    setEditingId(null);
+    setDraft(emptyDraft());
+    setErr(null);
+    setReview(null);
+  }
+
+  function renderParamForm(title: string) {
+    return (
+      <div className="criteria-form" ref={formRef}>
+        <h3>{title}</h3>
+        <label className="field">
+          <span>Name</span>
+          <input
+            value={draft.name}
+            onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))}
+            placeholder="Parameter name"
+          />
+        </label>
+        <label className="field">
+          <span>Max points</span>
+          <input
+            type="text"
+            inputMode="decimal"
+            value={draft.max_points}
+            onChange={(e) => setDraft((d) => ({ ...d, max_points: e.target.value }))}
+          />
+        </label>
+        <label className="field">
+          <span>Rule</span>
+          <textarea
+            rows={3}
+            value={draft.rule}
+            onChange={(e) => setDraft((d) => ({ ...d, rule: e.target.value }))}
+            placeholder="Pass / partial / fail criteria"
+          />
+        </label>
+        <label className="settings-toggle compact-toggle">
+          <input
+            type="checkbox"
+            checked={draft.allow_na}
+            onChange={(e) => setDraft((d) => ({ ...d, allow_na: e.target.checked }))}
+          />
+          <span>
+            <strong>Allow N/A</strong>
+          </span>
+        </label>
+
+        <div className="criteria-form-actions">
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={reviewBusy || busy}
+            onClick={reviewRule}
+          >
+            {reviewBusy ? "Reviewing…" : "AI review"}
+          </button>
+          <div className="criteria-form-right">
+            <button type="button" className="btn-secondary" disabled={busy} onClick={cancelForm}>
+              Cancel
+            </button>
+            <button type="button" className="run criteria-save" disabled={busy} onClick={saveParam}>
+              {busy ? "Saving…" : "Save"}
+            </button>
+          </div>
+        </div>
+
+        {review ? (
+          <div className={`criteria-review status-${review.status}`}>
+            <strong>
+              AI review: {review.status}
+              {review.source ? ` · ${review.source}` : ""}
+            </strong>
+            {(review.issues || []).length ? (
+              <ul>
+                {review.issues!.map((x) => (
+                  <li key={x}>{x}</li>
+                ))}
+              </ul>
+            ) : null}
+            {(review.questions || []).length ? (
+              <>
+                <p className="muted">Questions</p>
+                <ul>
+                  {review.questions!.map((x) => (
+                    <li key={x}>{x}</li>
+                  ))}
+                </ul>
+              </>
+            ) : null}
+            {review.suggested_rule ? (
+              <div className="criteria-suggest">
+                <p className="muted">Suggested rule</p>
+                <p>{review.suggested_rule}</p>
+                <button
+                  type="button"
+                  className="linkish"
+                  onClick={() =>
+                    setDraft((d) => ({
+                      ...d,
+                      rule: review.suggested_rule || d.rule,
+                    }))
+                  }
+                >
+                  Use suggested rule
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
+  async function saveParam() {
+    setBusy(true);
+    setErr(null);
+    setMsg(null);
+    const pts = Number(draft.max_points);
+    if (Number.isNaN(pts)) {
+      setErr("Max points must be a number");
+      setBusy(false);
+      return;
+    }
+    try {
+      const body = {
+        name: draft.name.trim(),
+        rule: draft.rule.trim(),
+        max_points: pts,
+        allow_na: draft.allow_na,
+      };
+      const url =
+        adding || !editingId
+          ? `/api/criteria/${encodeURIComponent(cat)}/parameters`
+          : `/api/criteria/${encodeURIComponent(cat)}/parameters/${encodeURIComponent(editingId)}`;
+      const res = await fetch(url, {
+        method: adding || !editingId ? "POST" : "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(
+          typeof data.detail === "string" ? data.detail : "Save failed"
+        );
+      }
+      setMsg(adding ? "Parameter added" : "Parameter updated");
+      cancelForm();
+      await onCriteriaChanged();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Save failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function requestDeleteParam(p: CriteriaParam) {
+    setErr(null);
+    setPendingDelete(p);
+  }
+
+  async function confirmDeleteParam() {
+    const p = pendingDelete;
+    if (!p) return;
+    setDeleteBusy(true);
+    setBusy(true);
+    setErr(null);
+    setMsg(null);
+    try {
+      const res = await fetch(
+        `/api/criteria/${encodeURIComponent(cat)}/parameters/${encodeURIComponent(p.id)}`,
+        { method: "DELETE" }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(
+          typeof data.detail === "string" ? data.detail : "Delete failed"
+        );
+      }
+      setMsg(`Deleted “${p.name}”`);
+      if (editingId === p.id) cancelForm();
+      setPendingDelete(null);
+      await onCriteriaChanged();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Delete failed");
+      setPendingDelete(null);
+    } finally {
+      setDeleteBusy(false);
+      setBusy(false);
+    }
+  }
+
+  async function reviewRule() {
+    setReviewBusy(true);
+    setReview(null);
+    setErr(null);
+    try {
+      const pts = Number(draft.max_points);
+      const res = await fetch("/api/criteria/review-rule", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: draft.name.trim(),
+          rule: draft.rule.trim(),
+          max_points: Number.isNaN(pts) ? 10 : pts,
+          allow_na: draft.allow_na,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(
+          typeof data.detail === "string" ? data.detail : "Review failed"
+        );
+      }
+      setReview(data as ReviewResult);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Review failed");
+    } finally {
+      setReviewBusy(false);
+    }
+  }
+
+  const showForm = adding || !!editingId;
+
+  function togglePanel(key: PanelKey) {
+    setOpenPanels((prev) => ({ ...prev, [key]: !prev[key] }));
+  }
+
+  function panelHeader(
+    key: PanelKey,
+    title: string,
+    meta: string,
+    summary?: string | null
+  ) {
+    const open = openPanels[key];
+    return (
+      <button
+        type="button"
+        className="settings-accordion-trigger"
+        aria-expanded={open}
+        onClick={() => togglePanel(key)}
+      >
+        <span className="settings-accordion-titles">
+          <strong>{title}</strong>
+          {summary ? <em>{summary}</em> : null}
+        </span>
+        <span className="settings-accordion-meta">
+          <span className="settings-accordion-pill">{meta}</span>
+          <span className="settings-accordion-toggle" aria-hidden>
+            {open ? "Hide" : "Show"}
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden>
+              <path
+                d={open ? "M4 10l4-4 4 4" : "M4 6l4 4 4-4"}
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </span>
+        </span>
+      </button>
+    );
+  }
+
   return (
     <div className="settings-page">
-      <section className="card settings-hero">
-        <p className="eyebrow">Bank Alfalah · Temporary model lab</p>
-        <h2>Pipeline models</h2>
+      <header className="settings-hero reveal" style={{ ["--reveal-delay" as string]: "0ms" }}>
+        <p className="eyebrow">Pipeline</p>
+        <h2>Settings</h2>
         <p className="muted">
-          Choose STT and LLM used for every re-evaluation. This page is for UI finalization and
-          will be removed once models are fixed in deployment.
+          STT and scoring models are locked for this deploy. Criteria and cache options stay
+          editable.
         </p>
-      </section>
+      </header>
+      <div className="settings-stack reveal" style={{ ["--reveal-delay" as string]: "40ms" }}>
+        <p className="settings-stack-label">Models</p>
 
-      <div className="settings-grid">
-        <section className="card">
-          <div className="card-head">
-            <h2>Speech to text</h2>
-            <span>Always runs locally</span>
+        <section className={`card settings-accordion${openPanels.stt ? " open" : ""}`}>
+          {panelHeader(
+            "stt",
+            "Speech to text",
+            "Local",
+            sttMeta ? sttMeta.label : null
+          )}
+          <div className="settings-accordion-panel" aria-hidden={!openPanels.stt}>
+            <div className="settings-accordion-body">
+              <div className="model-option-list" role="radiogroup" aria-label="STT model">
+                {sttOptions.map((o) => {
+                  const locked = o.id !== LOCKED_STT_ID;
+                  const active = stt === o.id;
+                  return (
+                    <button
+                      key={o.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      aria-disabled={locked}
+                      disabled={locked}
+                      title={locked ? "Locked for this deploy" : undefined}
+                      className={
+                        active
+                          ? "model-option active"
+                          : locked
+                            ? "model-option locked"
+                            : "model-option"
+                      }
+                      onClick={() => {
+                        if (!locked) onStt(o.id);
+                      }}
+                    >
+                      <span className="model-option-radio" aria-hidden />
+                      <span className="model-option-body">
+                        <strong>{o.label}</strong>
+                        {o.detail ? <em>{o.detail}</em> : null}
+                      </span>
+                      {locked ? (
+                        <span className="model-option-lock" aria-label="Locked">
+                          <LockIcon />
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           </div>
-          <div className="model-option-list" role="radiogroup" aria-label="STT model">
-            {sttOptions.map((o) => (
-              <button
-                key={o.id}
-                type="button"
-                role="radio"
-                aria-checked={stt === o.id}
-                className={stt === o.id ? "model-option active" : "model-option"}
-                onClick={() => onStt(o.id)}
-              >
-                <span className="model-option-radio" aria-hidden />
-                <span className="model-option-body">
-                  <strong>{o.label}</strong>
-                  {o.detail ? <em>{o.detail}</em> : null}
-                </span>
-              </button>
-            ))}
-          </div>
-          {sttMeta ? (
-            <p className="settings-active">
-              Active: <strong>{sttMeta.label}</strong>
-            </p>
-          ) : null}
         </section>
 
-        <section className="card">
-          <div className="card-head">
-            <h2>Language model</h2>
-            <span>Correction + QACE scoring</span>
+        <section className={`card settings-accordion${openPanels.llm ? " open" : ""}`}>
+          {panelHeader(
+            "llm",
+            "LLM",
+            "Scoring",
+            llmMeta
+              ? `${llmMeta.label}${llmMeta.backend ? ` · ${llmMeta.backend}` : ""}`
+              : null
+          )}
+          <div className="settings-accordion-panel" aria-hidden={!openPanels.llm}>
+            <div className="settings-accordion-body">
+              <div className="model-option-list" role="radiogroup" aria-label="LLM model">
+                {llmOptions.map((o) => {
+                  const locked = o.id !== LOCKED_LLM_ID;
+                  const active = llm === o.id;
+                  return (
+                    <button
+                      key={o.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      aria-disabled={locked}
+                      disabled={locked}
+                      title={locked ? "Locked for this deploy" : undefined}
+                      className={
+                        active
+                          ? "model-option active"
+                          : locked
+                            ? "model-option locked"
+                            : "model-option"
+                      }
+                      onClick={() => {
+                        if (!locked) onLlm(o.id);
+                      }}
+                    >
+                      <span className="model-option-radio" aria-hidden />
+                      <span className="model-option-body">
+                        <strong>{o.label}</strong>
+                        <em>
+                          {o.backend === "ollama"
+                            ? "Local · PII not masked"
+                            : o.backend === "openai"
+                              ? "Cloud · PII masked"
+                              : o.backend === "openrouter"
+                                ? "OpenRouter · PII masked"
+                                : o.backend || o.detail || o.id}
+                        </em>
+                      </span>
+                      {locked ? (
+                        <span className="model-option-lock" aria-label="Locked">
+                          <LockIcon />
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           </div>
-          <div className="model-option-list" role="radiogroup" aria-label="LLM model">
-            {llmOptions.map((o) => (
-              <button
-                key={o.id}
-                type="button"
-                role="radio"
-                aria-checked={llm === o.id}
-                className={llm === o.id ? "model-option active" : "model-option"}
-                onClick={() => onLlm(o.id)}
-              >
-                <span className="model-option-radio" aria-hidden />
-                <span className="model-option-body">
-                  <strong>{o.label}</strong>
-                  <em>
-                    {o.backend === "ollama"
-                      ? "Local · on-box · PII not masked"
-                      : o.backend === "openai"
-                        ? "Cloud · PII masked before send"
-                        : o.backend === "openrouter"
-                          ? "Cloud via OpenRouter · PII masked"
-                          : o.backend || o.detail || o.id}
-                  </em>
-                </span>
-              </button>
-            ))}
-          </div>
-          {llmMeta ? (
-            <p className="settings-active">
-              Active: <strong>{llmMeta.label}</strong>
-              {llmMeta.backend ? ` · ${llmMeta.backend}` : ""}
-            </p>
-          ) : null}
         </section>
 
-        <section className="card settings-wide">
-          <div className="card-head">
-            <h2>Caching</h2>
-            <span>Re-runs of the same audio</span>
+        <section className={`card settings-accordion${openPanels.cache ? " open" : ""}`}>
+          {panelHeader(
+            "cache",
+            "Caching",
+            "Re-runs",
+            forceStt ? "Force fresh" : "Cache on"
+          )}
+          <div className="settings-accordion-panel" aria-hidden={!openPanels.cache}>
+            <div className="settings-accordion-body">
+              <label className="settings-toggle">
+                <input
+                  type="checkbox"
+                  checked={forceStt}
+                  onChange={(e) => onForceStt(e.target.checked)}
+                />
+                <span>
+                  <strong>Force fresh run</strong>
+                  <em>Ignore STT / LLM / score caches</em>
+                </span>
+              </label>
+            </div>
           </div>
-          <label className="settings-toggle">
-            <input
-              type="checkbox"
-              checked={forceStt}
-              onChange={(e) => onForceStt(e.target.checked)}
-            />
-            <span>
-              <strong>Force fresh STT / LLM / score</strong>
-              <em>Ignore caches and recompute everything for the next run</em>
-            </span>
-          </label>
         </section>
       </div>
+
+      <div
+        className="settings-stack reveal"
+        style={{ ["--reveal-delay" as string]: "60ms" }}
+      >
+        <p className="settings-stack-label">Scoring</p>
+
+        <section
+          className={`card settings-accordion criteria-card${openPanels.criteria ? " open" : ""}`}
+        >
+          {panelHeader(
+            "criteria",
+            "Score parameters",
+            "Per category",
+            `${categories.reduce((n, t) => n + t.parameters.length, 0)} params`
+          )}
+          <div className="settings-accordion-panel" aria-hidden={!openPanels.criteria}>
+            <div className="settings-accordion-body">
+              <div className="criteria-tabs" role="tablist" aria-label="Call category">
+                {categories.map((t) => (
+                  <button
+                    key={t.category}
+                    type="button"
+                    role="tab"
+                    aria-selected={cat === t.category}
+                    className={cat === t.category ? "criteria-tab active" : "criteria-tab"}
+                    onClick={() => {
+                      setCat(t.category);
+                      cancelForm();
+                    }}
+                  >
+                    {t.label}
+                    <em>{t.parameters.length}</em>
+                  </button>
+                ))}
+              </div>
+
+              <div className="criteria-toolbar">
+                <p className="muted">
+                  {active?.parameters.length || 0} · max{" "}
+                  {(active?.parameters || []).reduce(
+                    (s, p) => s + Number(p.max_points || 0),
+                    0
+                  )}
+                </p>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={busy || showForm}
+                  onClick={startAdd}
+                >
+                  Add
+                </button>
+              </div>
+
+              {err ? <p className="error">{err}</p> : null}
+              {msg ? <p className="settings-ok">{msg}</p> : null}
+
+              {adding ? renderParamForm("New parameter") : null}
+
+              <ul className="criteria-list">
+                {(active?.parameters || []).map((p) => (
+                  <li
+                    key={p.id}
+                    className={
+                      editingId === p.id ? "criteria-item editing" : "criteria-item"
+                    }
+                  >
+                    <div className="criteria-item-row">
+                      <div className="criteria-item-main">
+                        <strong>{p.name}</strong>
+                        <span className="mono">max {p.max_points}</span>
+                        {p.allow_na ? <span className="criteria-pill">N/A ok</span> : null}
+                        {editingId === p.id ? null : <p>{p.rule}</p>}
+                      </div>
+                      <div className="criteria-item-actions">
+                        <button
+                          type="button"
+                          className="linkish"
+                          disabled={busy || (showForm && editingId !== p.id)}
+                          onClick={() => startEdit(p)}
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          className="linkish danger"
+                          disabled={busy || deleteBusy}
+                          onClick={() => requestDeleteParam(p)}
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </div>
+                    {editingId === p.id ? renderParamForm("Edit parameter") : null}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        </section>
+      </div>
+      <ConfirmDialog
+        open={!!pendingDelete}
+        title="Delete parameter"
+        message={
+          pendingDelete
+            ? `Delete “${pendingDelete.name}” from ${active?.label || cat}? Past runs keep their own snapshot.`
+            : ""
+        }
+        confirmLabel="Delete"
+        busy={deleteBusy}
+        onCancel={() => {
+          if (!deleteBusy) setPendingDelete(null);
+        }}
+        onConfirm={() => void confirmDeleteParam()}
+      />
     </div>
   );
 }

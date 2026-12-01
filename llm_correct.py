@@ -48,8 +48,11 @@ Rules:
    - Pakistani CNIC is exactly 13 digits. Prefer compact ASCII digits.
    - Prefer a reading the Agent later echoes or confirms.
    - Short dictation turns often use English digit names in Urdu script
-     (ون، ٹو، تری، فور، فائیو/پائیو، سکس/ٹیک، سیون، ایٹ، نائن). Convert those
-     to ASCII digits when the turn is clearly digit dictation.
+     (ون، ٹو، تری/تھی، فور، فائیو/پائیو، سکس/ٹیک، سیون، ایٹ، نائن، ڈبل/ٹرپل).
+     Convert those to ASCII digits when the turn is clearly digit dictation.
+   - NEVER replace a digit-dictation turn with [unclear]. Keep/normalize digits
+     even if the dictation landed on the Agent channel (stereo bleed) after a
+     number/CNIC ask. "ڈبل X" / double X repeats that digit.
 5. Glossary discipline (critical — glossary over-fit causes wrong meaning):
    - Prefer glossary spellings ONLY when phonetics clearly support that exact term.
    - NEVER force glossary words into unrelated fields. Hard negatives:
@@ -418,6 +421,8 @@ _SPOKEN_DIGIT_WORDS: dict[str, str] = {
     "three": "3",
     "تری": "3",
     "تھری": "3",
+    "تھی": "3",  # Whisper often drops ر from تھری
+    "tree": "3",
     "four": "4",
     "for": "4",
     "فور": "4",
@@ -442,14 +447,96 @@ _SPOKEN_DIGIT_WORDS: dict[str, str] = {
     "نائن": "9",
     "ناین": "9",
 }
-_SPOKEN_DIGIT_TOKEN_RE = re.compile(r"[A-Za-z؀-ۿ0-9٠-٩۰-۹]+")
+# "ڈبل سی" / "double C" — سی alone is only a six when preceded by double/triple.
+_SPOKEN_DIGIT_AFTER_DOUBLE: dict[str, str] = {
+    "سی": "6",
+    "c": "6",
+    "سیکس": "6",
+    "سکس": "6",
+    "سیون": "7",
+    "سیون": "7",
+}
+# Unicode word chars — Arabic comma/punctuation stay outside tokens ("نائن،" → نائن).
+_SPOKEN_DIGIT_TOKEN_RE = re.compile(r"[\w]+", re.UNICODE)
+_DIGIT_FILLERS = {
+    "sir",
+    "sar",
+    "سر",
+    "جی",
+    "ji",
+    "haan",
+    "ہاں",
+    "yes",
+    "ok",
+    "اوکے",
+    "اوکی",
+    "اے",  # filler / "a" before digit names
+    "اےے",
+}
+_DOUBLE_MARKERS = {"double", "ڈبل", "دبل", "dbl"}
+_TRIPLE_MARKERS = {"triple", "ٹرپل", "ترپل", "tpl"}
+
+
+def _digit_token_value(tok: str, *, after_repeat: bool = False) -> str | None:
+    low = tok.lower()
+    if re.fullmatch(r"[0-9]", tok):
+        return tok
+    if after_repeat and (
+        low in _SPOKEN_DIGIT_AFTER_DOUBLE or tok in _SPOKEN_DIGIT_AFTER_DOUBLE
+    ):
+        return _SPOKEN_DIGIT_AFTER_DOUBLE.get(low) or _SPOKEN_DIGIT_AFTER_DOUBLE.get(tok)
+    return _SPOKEN_DIGIT_WORDS.get(low) or _SPOKEN_DIGIT_WORDS.get(tok)
+
+
+def looks_like_digit_dictation(text: str) -> bool:
+    """True when a turn is mostly spoken digit names / digit chars (any speaker)."""
+    if not text or text.strip() == "[unclear]":
+        return False
+    raw = text.translate(_ARABIC_INDIC).strip()
+    compact = re.sub(r"[\s\-–—./،,]+", "", raw)
+    if re.fullmatch(r"[0-9]{2,18}", compact):
+        return True
+    # If normalize collapses to a digit string, treat as dictation (handles
+    # trailing "شکریہ" etc. after a spoken-number run — any call).
+    collapsed = normalize_spoken_digit_turn(text)
+    if collapsed != text.strip() and re.fullmatch(r"[0-9]{2,18}", collapsed):
+        return True
+    tokens = _SPOKEN_DIGIT_TOKEN_RE.findall(raw)
+    if not tokens or len(tokens) > 24:
+        return False
+    digit_hits = 0
+    accounted = 0
+    i = 0
+    while i < len(tokens):
+        low = tokens[i].lower()
+        if low in _DOUBLE_MARKERS or low in _TRIPLE_MARKERS:
+            if i + 1 < len(tokens) and _digit_token_value(
+                tokens[i + 1], after_repeat=True
+            ):
+                digit_hits += 2
+                accounted += 2
+                i += 2
+                continue
+        if _digit_token_value(tokens[i]):
+            digit_hits += 1
+            accounted += 1
+            i += 1
+            continue
+        if low in _DIGIT_FILLERS:
+            accounted += 1
+            i += 1
+            continue
+        i += 1
+    # Majority accounted (digits + fillers); need a real digit run.
+    return digit_hits >= 2 and accounted >= max(2, int(0.5 * len(tokens)))
 
 
 def normalize_spoken_digit_turn(text: str) -> str:
     """If a short turn is mostly spoken digit names, collapse to ASCII digits.
 
-    Handles Urdu-script ASR of English digit words (ٹو فور فائیو → 245) without
-    inventing digits for normal sentences.
+    Handles Urdu-script ASR of English digit words (ٹو فور فائیو → 245),
+    double/triple markers (ڈبل سکس → 66), and common Whisper near-misses
+    (تھی≈تھری) without inventing digits for normal sentences.
     """
     if not text or text.strip() == "[unclear]":
         return text
@@ -460,29 +547,43 @@ def normalize_spoken_digit_turn(text: str) -> str:
         return compact
 
     tokens = _SPOKEN_DIGIT_TOKEN_RE.findall(raw)
-    if not tokens or len(tokens) > 10:
+    # Phone dictation can be 11 spoken names + fillers; allow headroom.
+    if not tokens or len(tokens) > 24:
         return text
     digits: list[str] = []
     mapped = 0
-    for tok in tokens:
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
         low = tok.lower()
-        if re.fullmatch(r"[0-9]", tok):
-            digits.append(tok)
-            mapped += 1
+        # double/triple <digit> → repeat
+        if low in _DOUBLE_MARKERS or low in _TRIPLE_MARKERS:
+            reps = 3 if low in _TRIPLE_MARKERS else 2
+            if i + 1 >= len(tokens):
+                break
+            d = _digit_token_value(tokens[i + 1], after_repeat=True)
+            if d is None:
+                if mapped < 2:
+                    return text
+                break
+            digits.extend([d] * reps)
+            mapped += reps
+            i += 2
             continue
-        d = _SPOKEN_DIGIT_WORDS.get(low) or _SPOKEN_DIGIT_WORDS.get(tok)
+        d = _digit_token_value(tok)
         if d is not None:
             digits.append(d)
             mapped += 1
-        # ignore fillers like سر/جی/ہاں when converting
-        elif low in {"sir", "sar", "سر", "جی", "ji", "haan", "ہاں", "yes", "ok", "اوکے"}:
+            i += 1
             continue
-        else:
-            # Unknown token — abort if we already have few digits (likely not dictation)
-            if mapped < 2:
-                return text
-            # Trailing garbage after a digit run: stop
-            break
+        if low in _DIGIT_FILLERS:
+            i += 1
+            continue
+        # Unknown token — abort if we already have few digits (likely not dictation)
+        if mapped < 2:
+            return text
+        # Trailing garbage after a digit run: stop
+        break
     if mapped >= 2 and len(digits) >= 2:
         return "".join(digits)
     return text
@@ -500,6 +601,9 @@ _DOB_PHRASE_RE = re.compile(
     r"|ڈ[یی]?ٹو\s*بر[ڈدتھثهہ]+"
     r"|و?ر?ڈ[یی]?ٹو\s*بر[ڈدتھثهہ]+"
     r"|ر[یی]ٹ\s*آف\s*بر[تھثڈدهہ]+"
+    # Local-model / Whisper: ڈےٹو برس / ڈےٹ آف برس
+    r"|ڈ[ےیي]?ٹو?\s*بر[سشصث]"
+    r"|ڈ[ےیي]?ٹ\s*آف\s*بر[سشصث]"
     r")",
     re.IGNORECASE,
 )
@@ -512,8 +616,9 @@ _DOB_CONTEXT_RE = re.compile(
     r"(والدہ|والد|پیدائش|کنفرم|کنسپ|بتائ|نام\s*ور|date|birth|DOB)",
     re.IGNORECASE,
 )
-# Whisper: کنسپ / کنسپٹ کیجئے → کنفرم کیجئے (KYC confirm ask).
+# Whisper / local LLM: کنسپ / کنسپٹ / کنفارم → کنفرم (KYC confirm ask).
 _CONFIRM_KIJIYE_RE = re.compile(r"کنسپ(?:ٹ|ت)?\s*(کیج)", re.IGNORECASE)
+_CONFIRM_WORD_RE = re.compile(r"کنفارم|confirm", re.IGNORECASE)
 
 # "khush amdeed" → خوش آمدید (often stuffed into the Agent name slot).
 _KHUSH_AMDEED_RE = re.compile(
@@ -562,6 +667,7 @@ def normalize_callcenter_loan_phrases(text: str) -> str:
     if _DOB_CONTEXT_RE.search(out):
         out = _DOB_TATTOO_MUSH_RE.sub("ڈیٹ آف برتھ", out)
     out = _CONFIRM_KIJIYE_RE.sub(r"کنفرم \1", out)
+    out = _CONFIRM_WORD_RE.sub("کنفرم", out)
     out = _FEEDBACK_PHRASE_RE.sub("فیڈبیک", out)
     out = _KHUSH_AMDEED_RE.sub("خوش آمدید", out)
     return out
@@ -709,10 +815,11 @@ def repair_garbled_agent_closing(
     *,
     closing_slot: bool = False,
 ) -> str:
-    """Last-batch Agent turns: structure-only close only for true ASR garbage.
+    """Last Agent turn(s) only: structure-only close for true ASR garbage.
 
-    Requires a phonetic closing cue (thanks / feedback / goodbye class) so we
-    never invent a polished ending from unrelated mush.
+    Requires a phonetic closing cue (thanks / feedback / goodbye class).
+    Never rewrites long substantive turns (process/policy speech that happens
+    to contain شکریہ) — that destroyed real dialogue in local batches.
     """
     if not closing_slot:
         return text
@@ -720,6 +827,9 @@ def repair_garbled_agent_closing(
     orig = (original or "").strip()
     if not proposed or proposed == "[unclear]":
         return proposed or orig
+    # Long turns are process/content — never collapse to a stock goodbye.
+    if len(proposed) > 110 or len(orig) > 110:
+        return proposed
     has_cue = bool(_CLOSING_CUE_RE.search(proposed) or _CLOSING_CUE_RE.search(orig))
     if not has_cue:
         return proposed
@@ -883,6 +993,76 @@ def _parse_json_array(text: str) -> list[dict]:
 
 # Groq (and some other Cloudflare fronts) reject Python-urllib's default UA with 403/1010.
 _HTTP_USER_AGENT = "QOC-transcript-corrector/1.0"
+_GROQ_MAX_OUT = 900
+_groq_itpm_events: list[tuple[float, int]] = []
+
+
+def _groq_itpm_limit() -> int:
+    # Free/on_demand ITPM is often 7k — leave headroom so a full prompt still fits.
+    return max(1000, _env_int("GROQ_ITPM_LIMIT", 6500))
+
+
+def _estimate_prompt_tokens(messages: list[dict]) -> int:
+    """Rough token estimate for pacing (Urdu/Latin mix ≈ 2 chars/token)."""
+    text = "\n".join(str(m.get("content") or "") for m in messages)
+    return max(64, len(text) // 2)
+
+
+def _parse_retry_after_seconds(raw: str, headers: object | None, attempt: int) -> float:
+    """Prefer provider 'try again in Xs/ms' / Retry-After; else backoff."""
+    if headers is not None:
+        try:
+            ra = headers.get("Retry-After")  # type: ignore[attr-defined]
+            if ra is not None:
+                return max(0.25, float(ra))
+        except (TypeError, ValueError, AttributeError):
+            pass
+    m = re.search(
+        r"try again in\s+([\d.]+)\s*(ms|s(?:ec(?:onds?)?)?)\b",
+        raw or "",
+        re.IGNORECASE,
+    )
+    if m:
+        val = float(m.group(1))
+        unit = m.group(2).lower()
+        sec = val / 1000.0 if unit.startswith("ms") else val
+        return max(0.25, sec + 0.15)
+    # ITPM windows need longer waits than RPM — escalate up to ~60s.
+    return min(60.0, 6.0 * attempt)
+
+
+def _groq_pace(need_tokens: int) -> None:
+    """Stay under Groq input-tokens-per-minute so batches don't thrash on 429."""
+    import time
+
+    limit = _groq_itpm_limit()
+    need = max(1, int(need_tokens))
+    if need > limit:
+        # Single prompt larger than the minute budget — still try; retry will wait.
+        print(
+            f"[warn] Groq prompt ~{need} tokens exceeds ITPM budget {limit}; "
+            "expect slow retries (lower LLM_CONTEXT_TURNS or upgrade tier)"
+        )
+        return
+    while True:
+        now = time.monotonic()
+        cutoff = now - 60.0
+        global _groq_itpm_events
+        _groq_itpm_events = [(t, n) for t, n in _groq_itpm_events if t >= cutoff]
+        used = sum(n for _, n in _groq_itpm_events)
+        if used + need <= limit or not _groq_itpm_events:
+            return
+        # Wait until enough of the oldest usage ages out of the 60s window.
+        oldest_t, _oldest_n = _groq_itpm_events[0]
+        wait = max(0.5, (oldest_t + 60.0) - now + 0.05)
+        print(f"[pace] Groq ITPM {used}+{need}>{limit}; waiting {wait:.1f}s…")
+        time.sleep(wait)
+
+
+def _groq_record_usage(tokens: int) -> None:
+    import time
+
+    _groq_itpm_events.append((time.monotonic(), max(1, int(tokens))))
 
 
 def _http_json(
@@ -892,11 +1072,14 @@ def _http_json(
     timeout: int = 180,
     retries: int = 3,
 ) -> dict:
-    """POST JSON with short retries for flaky OpenRouter connections."""
+    """POST JSON with retries for rate-limits and flaky upstreams."""
     import time
 
     body = json.dumps(payload).encode("utf-8")
     merged = {"User-Agent": _HTTP_USER_AGENT, **headers}
+    # Groq ITPM 429s often need many short waits across a long call.
+    if "groq.com" in (url or "").lower():
+        retries = max(retries, 10)
     last_exc: BaseException | None = None
     for attempt in range(1, retries + 1):
         req = urllib.request.Request(url, data=body, headers=merged, method="POST")
@@ -907,8 +1090,15 @@ def _http_json(
             raw = exc.read().decode("utf-8", errors="replace")
             # Retry rate-limits / upstream blips; fail fast on 4xx like bad model id.
             if exc.code in {408, 429, 500, 502, 503, 504} and attempt < retries:
-                wait = 8 * attempt if exc.code == 429 else 2 * attempt
-                print(f"[warn] LLM HTTP {exc.code}; retry {attempt}/{retries} in {wait}s…")
+                wait = (
+                    _parse_retry_after_seconds(raw, getattr(exc, "headers", None), attempt)
+                    if exc.code == 429
+                    else float(2 * attempt)
+                )
+                print(
+                    f"[warn] LLM HTTP {exc.code}; retry {attempt}/{retries} "
+                    f"in {wait:.2f}s…"
+                )
                 time.sleep(wait)
                 last_exc = RuntimeError(f"Cloud LLM HTTP {exc.code}: {raw[:500]}")
                 continue
@@ -956,7 +1146,7 @@ class TranscriptCorrector:
         # Smaller batches → fewer shape failures; 6 is a good accuracy/speed tradeoff.
         self.max_turns = max_turns if max_turns is not None else _env_int("LLM_CHUNK_TURNS", 6)
         self.context_turns = (
-            context_turns if context_turns is not None else _env_int("LLM_CONTEXT_TURNS", 4)
+            context_turns if context_turns is not None else _env_int("LLM_CONTEXT_TURNS", 8)
         )
         self.max_output_tokens = _env_int("LLM_MAX_OUTPUT_TOKENS", 4000)
         self.structured_recovery = _env_bool("LLM_STRUCTURED_RECOVERY", False)
@@ -972,6 +1162,7 @@ class TranscriptCorrector:
         self.name_detector = _env("PII_NAME_DETECTOR", "ollama").strip().lower()
         self.pii_ollama_host = _env("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
         self.pii_ollama_model = _env("PII_OLLAMA_MODEL", "qwen3.8:27b-iq4xs")
+        self.is_groq = False
 
         if self.backend == "openrouter":
             base = _env("LLM_API_BASE", "https://openrouter.ai/api/v1").rstrip("/")
@@ -998,6 +1189,7 @@ class TranscriptCorrector:
             self.api_base = base
             self.model = model or _env("LLM_MODEL", "gpt-4o-mini")
             if "groq.com" in base.lower():
+                self.is_groq = True
                 key = (
                     _env("GROQ_API_KEY", "")
                     or _env("OPENAI_API_KEY", "")
@@ -1011,7 +1203,12 @@ class TranscriptCorrector:
                     raise RuntimeError(
                         "Groq needs GROQ_API_KEY in .env (https://console.groq.com/keys)"
                     )
-                print(f"LLM corrector [groq] ({self.model}) @ {self.api_base}")
+                # Groq completion hard-cap; dialogue JSON must stay small.
+                self.max_output_tokens = min(self.max_output_tokens, _GROQ_MAX_OUT)
+                print(
+                    f"LLM corrector [groq] ({self.model}) @ {self.api_base} "
+                    f"(ITPM pace≤{_groq_itpm_limit()}, max_out={self.max_output_tokens})"
+                )
             else:
                 key = _env("OPENAI_API_KEY", "") or _env("LLM_API_KEY", "")
                 # Do not send an OpenRouter key to api.openai.com
@@ -1086,6 +1283,11 @@ class TranscriptCorrector:
             messages = self.redactor.mask_messages(messages)
         if self.payload_log is not None:
             self._log_payload(messages)
+        est_in = _estimate_prompt_tokens(messages)
+        if getattr(self, "is_groq", False) or "groq.com" in getattr(
+            self, "api_base", ""
+        ).lower():
+            _groq_pace(est_in)
         payload = {
             "model": self.model,
             "temperature": self.temperature,
@@ -1107,6 +1309,13 @@ class TranscriptCorrector:
             raise RuntimeError(f"Cloud LLM HTTP {exc.code}: {body[:500]}") from exc
         except urllib.error.URLError as exc:
             raise RuntimeError(f"Cannot reach {self.api_base}: {exc}") from exc
+        # Prefer provider usage when present; else keep estimate for ITPM pacing.
+        if getattr(self, "is_groq", False) or "groq.com" in getattr(
+            self, "api_base", ""
+        ).lower():
+            usage = data.get("usage") or {}
+            used = int(usage.get("prompt_tokens") or usage.get("prompt_tokens_count") or 0)
+            _groq_record_usage(used if used > 0 else est_in)
         choices = data.get("choices") or []
         if not choices:
             raise RuntimeError(f"Empty LLM response: {data!r}"[:400])
@@ -1316,6 +1525,15 @@ class TranscriptCorrector:
         orig_norm = normalize_callcenter_loan_phrases(
             normalize_spoken_digit_turn(normalize_digit_spans(orig))
         )
+        # Model often wipes spoken digit dictation to [unclear] (esp. Agent-channel
+        # bleed). Prefer normalized ASR digits over discarding the number.
+        if (
+            text.strip() in {"", "[unclear]"}
+            and looks_like_digit_dictation(orig)
+        ):
+            recovered = normalize_spoken_digit_turn(normalize_digit_spans(orig))
+            if recovered and recovered.strip() not in {"", "[unclear]"}:
+                text = recovered
         if self._is_glossary_dump(text) and not self._is_glossary_dump(orig):
             text = orig_norm
         # General anti-invention: unsupported fluent rewrites revert to ASR
@@ -1332,9 +1550,12 @@ class TranscriptCorrector:
                 text, orig_norm, closing_slot=closing_slot
             )
             # Mid-call Agent soup that is still unusable → [unclear] (all calls).
+            # Never destroy digit dictation this way.
             if (
                 not opening_slot
                 and not closing_slot
+                and not looks_like_digit_dictation(text)
+                and not looks_like_digit_dictation(orig)
                 and _is_garbage_opening(text)
                 and not _GREETING_CUES_RE.search(text)
                 and not _CLOSING_CUE_RE.search(text)
@@ -1353,6 +1574,12 @@ class TranscriptCorrector:
             (i for i, t in enumerate(turns) if t.get("speaker") == "Agent"),
             None,
         )
+        # Only the last Agent turn may get structure-only closing repair
+        # (never the whole final LLM batch — that wiped process speech).
+        agent_indices = [
+            i for i, t in enumerate(turns) if t.get("speaker") == "Agent"
+        ]
+        closing_agent_ids = set(agent_indices[-1:]) if agent_indices else set()
         index_base = 0
         accepted_batches = 0
         rejected_batches = 0
@@ -1362,7 +1589,6 @@ class TranscriptCorrector:
             by_index = self._correct_batch_indexed(
                 before, batch, after, index_base=index_base, batch_no=bi
             )
-            in_closing = self._closing_batch(after)
             if by_index is None:
                 rejected_batches += 1
                 print(
@@ -1370,12 +1596,13 @@ class TranscriptCorrector:
                 )
                 for offset, orig in enumerate(batch):
                     raw = (orig.get("text") or "").strip()
+                    idx = index_base + offset
                     text = self._accept_turn_text(
                         raw,
                         raw,
                         speaker=orig.get("speaker"),
-                        opening_slot=(index_base + offset) == first_agent_i,
-                        closing_slot=in_closing,
+                        opening_slot=idx == first_agent_i,
+                        closing_slot=idx in closing_agent_ids,
                     )
                     corrected.append(
                         {
@@ -1396,7 +1623,7 @@ class TranscriptCorrector:
                         by_index.get(idx, ""),
                         speaker=orig.get("speaker"),
                         opening_slot=idx == first_agent_i,
-                        closing_slot=in_closing,
+                        closing_slot=idx in closing_agent_ids,
                     )
                     if text != orig_text:
                         changed += 1
@@ -1594,9 +1821,11 @@ TRANSCRIPT:
         accepted: list[dict] = []
         for (field_type, _), items in groups.items():
             total_digits = sum(len(item["digits"]) for item in items)
+            # Phone: accept partial 7–12 (ASR often drops a chunk) rather than
+            # discarding a recoverable prefix entirely.
             valid_length = (
                 (field_type == "cnic" and total_digits == 13)
-                or (field_type == "phone" and 10 <= total_digits <= 12)
+                or (field_type == "phone" and 7 <= total_digits <= 12)
                 or (field_type == "year" and total_digits == 4)
             )
             if not valid_length:

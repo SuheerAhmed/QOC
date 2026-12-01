@@ -15,6 +15,7 @@ import os
 import re
 import statistics
 import threading
+import time
 import traceback
 import uuid
 from collections import Counter, deque
@@ -25,10 +26,12 @@ from typing import Any
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 ROOT = Path(__file__).resolve().parents[1]
+FRONTEND_DIST = ROOT / "frontend" / "dist"
 load_dotenv(ROOT / ".env")
 
 UPLOAD_DIR = ROOT / "uploads"
@@ -44,8 +47,13 @@ LLM_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".amr", ".wma", ".webm"}
 
+# Shown in Settings. Only whisper + local Qwen are selectable (UI lock); others are display-only.
 STT_OPTIONS = [
-    {"id": "whisper", "label": "Whisper large-v3", "detail": "Stereo L=Agent / R=Customer (default)"},
+    {
+        "id": "whisper",
+        "label": "Whisper large-v3",
+        "detail": "Local faster-whisper · stereo L=Agent / R=Customer",
+    },
     {"id": "moss", "label": "MOSS diarize", "detail": "Full-mix diarization (needs local MOSS weights)"},
     {"id": "wav2vec2", "label": "Wav2Vec2 Urdu", "detail": "Urdu CTC model"},
     {"id": "gemma", "label": "Gemma 4 E2B-IT", "detail": "Local multimodal ASR (needs local weights)"},
@@ -53,14 +61,18 @@ STT_OPTIONS = [
 
 LLM_OPTIONS = [
     {
+        "id": "qwen3.8:27b-iq4xs",
+        "label": "Qwen3.8 27B IQ4_XS local (Ollama)",
+        "backend": "ollama",
+    },
+    {"id": "qwen3:30b-a3b-instruct-2507-q4_K_M", "label": "Qwen3 30B local (Ollama)", "backend": "ollama"},
+    {
         "id": "groq/qwen3.8-27b",
-        "label": "Qwen3.8 27B (Groq free)",
+        "label": "Qwen3.8 27B (Groq cloud)",
         "backend": "openai",
         "api_base": "https://api.groq.com/openai/v1",
         "api_model": "qwen/qwen3.8-27b",
     },
-    {"id": "qwen3.8:27b-iq4xs", "label": "Qwen3.8 27B IQ4_XS local (Ollama)", "backend": "ollama"},
-    {"id": "qwen3:30b-a3b-instruct-2507-q4_K_M", "label": "Qwen3 30B local (Ollama)", "backend": "ollama"},
     {
         "id": "gpt-4o-mini",
         "label": "GPT-4o mini (OpenAI)",
@@ -129,6 +141,8 @@ app.add_middleware(
         "http://127.0.0.1:5173",
         "http://localhost:4173",
         "http://127.0.0.1:4173",
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -236,6 +250,40 @@ def _set_job(job_id: str, **fields: Any) -> None:
         pass
 
 
+def _ai_highlights_from_reeval(reeval: dict[str, Any] | None) -> dict[str, Any]:
+    """Positive / negative parameter points for MIS hover cards (from stored AI scores)."""
+    reeval = reeval if isinstance(reeval, dict) else {}
+    positive: list[dict[str, Any]] = []
+    negative: list[dict[str, Any]] = []
+    for cmp in reeval.get("comparisons") or []:
+        if not isinstance(cmp, dict):
+            continue
+        outcome = str(cmp.get("ai_outcome") or "").strip().lower()
+        name = str(cmp.get("name") or cmp.get("id") or "Parameter").strip()
+        note = str(cmp.get("explanation") or cmp.get("evidence") or "").strip()
+        if len(note) > 160:
+            note = note[:157].rstrip() + "…"
+        item = {
+            "name": name,
+            "outcome": outcome,
+            "note": note,
+            "score": cmp.get("ai_score"),
+            "max_points": cmp.get("max_points"),
+        }
+        if outcome == "compliant":
+            positive.append(item)
+        elif outcome in {"non_compliant", "partial"}:
+            negative.append(item)
+    summary = str(((reeval.get("ai") or {}) if isinstance(reeval.get("ai"), dict) else {}).get("summary") or "").strip()
+    if len(summary) > 280:
+        summary = summary[:277].rstrip() + "…"
+    return {
+        "summary": summary,
+        "positive": positive[:8],
+        "negative": negative[:8],
+    }
+
+
 def _list_runs(*, statuses: set[str] | None = None) -> list[dict[str, Any]]:
     """Session summaries. Default statuses={done} for MIS; UI may pass terminal set."""
     want = statuses or {"done"}
@@ -275,12 +323,27 @@ def _list_runs(*, statuses: set[str] | None = None) -> list[dict[str, Any]]:
                 "file": result.get("file") or data.get("file"),
                 "call_id": reeval.get("call_id") or data.get("call_id"),
                 "officer_id": reeval.get("officer_id") or data.get("officer_id"),
+                "officer_name": reeval.get("officer_name") or data.get("officer_name"),
                 "call_category": reeval.get("call_category") or data.get("call_category"),
                 "stt_engine": result.get("stt_engine") or data.get("stt_engine"),
                 "llm_model": result.get("llm_model") or data.get("llm_model"),
                 "turn_count": result.get("turn_count"),
                 "created_at": data.get("created_at"),
                 "updated_at": data.get("updated_at"),
+                "processing_seconds": data.get("processing_seconds")
+                if data.get("processing_seconds") is not None
+                else (result.get("processing_seconds") if isinstance(result, dict) else None),
+                "processing_label": data.get("processing_label")
+                or (
+                    result.get("processing_label")
+                    if isinstance(result, dict)
+                    else None
+                )
+                or _fmt_duration(
+                    float(data["processing_seconds"])
+                    if data.get("processing_seconds") is not None
+                    else None
+                ),
                 "classification": reeval.get("classification") or status,
                 "classification_label": classification_label,
                 "qacc_overall": (reeval.get("qacc") or {}).get("overall")
@@ -292,6 +355,7 @@ def _list_runs(*, statuses: set[str] | None = None) -> list[dict[str, Any]]:
                 "review_status": reeval.get("review_status"),
                 "provisional": reeval.get("provisional"),
                 "discrepancy_count": len(reeval.get("discrepancies") or []),
+                "ai_highlights": _ai_highlights_from_reeval(reeval if isinstance(reeval, dict) else {}),
                 "batch_id": data.get("batch_id"),
                 "batch_index": data.get("batch_index"),
                 "batch_total": data.get("batch_total"),
@@ -484,6 +548,7 @@ def _session_summary_from_job(data: dict[str, Any]) -> dict[str, Any]:
         "file": result.get("file") or data.get("file"),
         "call_id": reeval.get("call_id") or data.get("call_id"),
         "officer_id": reeval.get("officer_id") or data.get("officer_id"),
+        "officer_name": reeval.get("officer_name") or data.get("officer_name"),
         "call_category": reeval.get("call_category") or data.get("call_category"),
         "stt_engine": result.get("stt_engine") or data.get("stt_engine"),
         "llm_model": result.get("llm_model") or data.get("llm_model"),
@@ -679,6 +744,11 @@ def _eval_worker_loop() -> None:
                 continue
 
         try:
+            # Wall-clock processing only (excludes queue wait) for per-call / avg timing.
+            _set_job(
+                job_id,
+                processing_started_at=datetime.now(timezone.utc).isoformat(),
+            )
             _sync_batch_progress(str(batch_id) if batch_id else None)
             _run_pipeline(
                 job_id=job_id,
@@ -687,6 +757,9 @@ def _eval_worker_loop() -> None:
                 llm_model=str(pipeline.get("llm_model") or ""),
                 call_id=str(pipeline.get("call_id") or job.get("call_id") or ""),
                 officer_id=str(pipeline.get("officer_id") or job.get("officer_id") or ""),
+                officer_name=str(
+                    pipeline.get("officer_name") or job.get("officer_name") or ""
+                ),
                 call_category=str(pipeline.get("call_category") or job.get("call_category") or "inbound"),
                 qacc_overall=pipeline.get("qacc_overall"),
                 qacc_scores=pipeline.get("qacc_scores") or {},
@@ -731,28 +804,67 @@ def _get_asr(engine: str, model: str | None = None):
 
     tr.configure_output_dirs(engine, whisper_model=model or tr.WHISPER_MODEL)
 
-    if engine == "moss":
-        from moss_asr import MossTranscriber
-
-        asr = MossTranscriber(model_id=model or None)
-    elif engine == "gemma":
-        from gemma_asr import GemmaTranscriber, resolve_gemma_model_id
-
-        asr = GemmaTranscriber(model_id=model or resolve_gemma_model_id())
-    elif engine == "wav2vec2":
-        asr = tr.Wav2Vec2Transcriber(use_lm=True, beam_width=100)
-    else:
-        asr = tr.WhisperTranscriber(model or tr.WHISPER_MODEL, tr.BATCH_SIZE_DEFAULT, tr.BEAMS_DEFAULT)
-        asr.model_id = model or tr.WHISPER_MODEL
+    if engine != "whisper":
+        raise RuntimeError(
+            f"STT engine '{engine}' is not packaged in this deploy "
+            "(production uses Whisper large-v3 only)."
+        )
+    asr = tr.WhisperTranscriber(model or tr.WHISPER_MODEL, tr.BATCH_SIZE_DEFAULT, tr.BEAMS_DEFAULT)
+    asr.model_id = model or tr.WHISPER_MODEL
 
     with _asr_lock:
         _asr_cache[key] = asr
     return asr
 
 
-def _release_asr() -> None:
-    """Free STT model GPU memory so the local LLM has the card to itself."""
+def _env_flag(key: str, default: bool) -> bool:
+    raw = (os.getenv(key) or "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _gpu_model_policy() -> str:
+    """
+    swap     — unload Ollama before STT, release Whisper before LLM (default; required on A16 16GB).
+    resident — keep both on GPU when VRAM allows (≥24GB); OOM falls back to swap.
+    """
+    raw = (os.getenv("GPU_MODEL_POLICY") or "swap").strip().lower()
+    if raw in {"resident", "keep", "shared"}:
+        return "resident"
+    # Legacy knob: RELEASE_ASR_AFTER_STT=false implies resident-ish keep.
     if not _env_flag("RELEASE_ASR_AFTER_STT", True):
+        return "resident"
+    return "swap"
+
+
+def _cuda_oom_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    needles = (
+        "out of memory",
+        "cuda out of memory",
+        "cudaerror",
+        "insufficient memory",
+        "not enough memory",
+        "vram",
+        "failed to allocate",
+        "model requires more system memory",
+    )
+    if any(n in msg for n in needles):
+        return True
+    try:
+        import torch
+
+        return isinstance(exc, torch.cuda.OutOfMemoryError)
+    except Exception:
+        return False
+
+
+def _release_asr(*, force: bool = False) -> None:
+    """Free STT model GPU memory so the local LLM has the card to itself."""
+    if not force and _gpu_model_policy() == "resident":
+        return
+    if not force and not _env_flag("RELEASE_ASR_AFTER_STT", True):
         return
     with _asr_lock:
         if not _asr_cache:
@@ -770,10 +882,13 @@ def _release_asr() -> None:
         pass
 
 
-def _unload_ollama_models() -> None:
-    """Evict idle Ollama models (QOC is their only user) before STT claims the GPU."""
-    if not _env_flag("RELEASE_ASR_AFTER_STT", True):
-        return
+def _unload_ollama_models(*, force: bool = False) -> float:
+    """Evict idle Ollama models before STT claims the GPU. Returns seconds spent."""
+    t0 = time.perf_counter()
+    if not force and _gpu_model_policy() == "resident":
+        return 0.0
+    if not force and not _env_flag("RELEASE_ASR_AFTER_STT", True):
+        return 0.0
     import urllib.request
 
     host = (os.getenv("OLLAMA_HOST") or "http://127.0.0.1:11434").rstrip("/")
@@ -788,13 +903,7 @@ def _unload_ollama_models() -> None:
             urllib.request.urlopen(req, timeout=30).read()
     except Exception:
         pass
-
-
-def _env_flag(key: str, default: bool) -> bool:
-    raw = (os.getenv(key) or "").strip().lower()
-    if not raw:
-        return default
-    return raw in {"1", "true", "yes", "on"}
+    return round(time.perf_counter() - t0, 3)
 
 
 def _parse_qacc_scores(raw: str) -> dict[str, Any]:
@@ -886,7 +995,16 @@ def _parse_manifest(raw: str) -> dict[str, dict[str, Any]]:
     if not reader.fieldnames:
         raise HTTPException(400, "manifest CSV has no header")
     out = {}
-    meta_keys = {"filename", "file", "source_name", "call_id", "officer_id", "call_category", "qacc_overall"}
+    meta_keys = {
+        "filename",
+        "file",
+        "source_name",
+        "call_id",
+        "officer_id",
+        "officer_name",
+        "call_category",
+        "qacc_overall",
+    }
     for row in reader:
         name = (
             (row.get("filename") or row.get("file") or row.get("source_name") or "")
@@ -909,6 +1027,7 @@ def _parse_manifest(raw: str) -> dict[str, dict[str, Any]]:
             "filename": Path(name).name,
             "call_id": (row.get("call_id") or "").strip(),
             "officer_id": (row.get("officer_id") or "").strip(),
+            "officer_name": (row.get("officer_name") or "").strip(),
             "call_category": (row.get("call_category") or "").strip(),
         }
         overall_raw = (row.get("qacc_overall") or "").strip()
@@ -946,6 +1065,7 @@ def _run_batch_queue(batch_id: str, queue: list[dict[str, Any]]) -> None:
                 llm_model=item["llm_model"],
                 call_id=item["call_id"],
                 officer_id=item["officer_id"],
+                officer_name=str(item.get("officer_name") or ""),
                 call_category=item["call_category"],
                 qacc_overall=item.get("qacc_overall"),
                 qacc_scores=item.get("qacc_scores") or {},
@@ -1058,7 +1178,7 @@ def _llm_cache_key(*, turns_fp: str, llm_model: str) -> str:
     # Local Ollama never masks; cloud follows PII_MASKING.
     pii_effective = "false" if backend == "ollama" else os.getenv("PII_MASKING", "true")
     settings = (
-        f"v12-loan-phrases-dob-khush|backend={backend}"
+        f"v14-ctx8-spoken-digit|backend={backend}"
         f"|chunk={os.getenv('LLM_CHUNK_TURNS', '6')}"
         f"|ctx={os.getenv('LLM_CONTEXT_TURNS', '4')}"
         f"|seed={os.getenv('LLM_SEED', '42')}"
@@ -1138,6 +1258,7 @@ def _require_complete_intake(
     call_category: str,
     qacc_overall: float | None,
     qacc_scores: dict[str, Any],
+    officer_name: str = "",
 ) -> None:
     """Reject incomplete QACC intake (batch must not run on empty defaults)."""
     from api.criteria import get_template
@@ -1147,6 +1268,8 @@ def _require_complete_intake(
         errors.append(f"{label}: call_id is required")
     if not (officer_id or "").strip() or (officer_id or "").strip().lower() == "unknown":
         errors.append(f"{label}: officer_id is required")
+    if not (officer_name or "").strip():
+        errors.append(f"{label}: officer_name is required")
     try:
         template = get_template(call_category)
     except KeyError:
@@ -1186,6 +1309,7 @@ def _run_pipeline(
     qacc_overall: float | None,
     qacc_scores: dict[str, Any],
     force_stt: bool = False,
+    officer_name: str = "",
 ) -> None:
     def _abort_if_cancelled() -> bool:
         if not _job_cancelled(job_id):
@@ -1230,6 +1354,7 @@ def _run_pipeline(
                         "schema": "qace_reevaluation_v1",
                         "call_id": call_id,
                         "officer_id": officer_id,
+                        "officer_name": (officer_name or "").strip() or None,
                         "call_category": call_category,
                         "classification": "unable_to_evaluate",
                         "classification_label": "Unable to evaluate",
@@ -1289,7 +1414,17 @@ def _run_pipeline(
         cache_key = _stt_cache_key(audio_path, stt_engine, tr.WHISPER_MODEL)
         cached = None if force_stt else _load_stt_cache(cache_key)
         stt_from_cache = False
+        gpu_policy = _gpu_model_policy()
+        stage_timing: dict[str, Any] = {
+            "gpu_policy": gpu_policy,
+            "stt_s": None,
+            "llm_s": None,
+            "score_s": None,
+            "ollama_unload_s": 0.0,
+            "stt_oom_fallback": False,
+        }
 
+        t_stt = time.perf_counter()
         if cached is not None:
             result = {
                 "file": audio_path.name,
@@ -1307,8 +1442,6 @@ def _run_pipeline(
                 stt_cache="hit",
             )
         else:
-            _unload_ollama_models()
-            asr = _get_asr(stt_engine)
             keywords: list[str] = []
             if tr.KEYWORDS_FILE.exists():
                 keywords = [
@@ -1317,15 +1450,43 @@ def _run_pipeline(
                     if k.strip() and not k.startswith("#")
                 ]
 
-            if stt_engine == "moss":
-                result = tr.process_file_moss(audio_path, asr, keywords)
-            else:
-                result = tr.process_file(
+            def _run_whisper() -> dict[str, Any]:
+                asr_local = _get_asr(stt_engine)
+                return tr.process_file(
                     audio_path,
-                    asr,
+                    asr_local,
                     tr.TOP_DB_DEFAULT,
                     keywords,
                 )
+
+            # resident: leave Ollama loaded; swap: unload first.
+            stage_timing["ollama_unload_s"] = _unload_ollama_models()
+            try:
+                result = _run_whisper()
+            except Exception as stt_exc:
+                if gpu_policy == "resident" and _cuda_oom_error(stt_exc):
+                    print(
+                        f"[gpu] resident OOM during STT — falling back to swap "
+                        f"({stt_exc})"
+                    )
+                    stage_timing["stt_oom_fallback"] = True
+                    stage_timing["gpu_policy"] = "resident→swap"
+                    stage_timing["ollama_unload_s"] = round(
+                        float(stage_timing["ollama_unload_s"] or 0)
+                        + _unload_ollama_models(force=True),
+                        3,
+                    )
+                    _release_asr(force=True)
+                    try:
+                        import torch
+
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                    except Exception:
+                        pass
+                    result = _run_whisper()
+                else:
+                    raise
             try:
                 _save_stt_cache(
                     cache_key, result, stt_engine=stt_engine, whisper_model=tr.WHISPER_MODEL
@@ -1333,8 +1494,13 @@ def _run_pipeline(
             except OSError:
                 pass
             _set_job(job_id, stt_cache="miss")
-            del asr
-            _release_asr()
+            # Under swap (or OOM fallback), free Whisper before LLM.
+            if stage_timing["gpu_policy"] != "resident":
+                _release_asr(force=True)
+            else:
+                # Keep ASR cached; drop local ref only.
+                pass
+        stage_timing["stt_s"] = round(time.perf_counter() - t_stt, 2)
 
         turns = result.get("turns") or []
         if _abort_if_cancelled():
@@ -1348,6 +1514,7 @@ def _run_pipeline(
             stt_cache="hit" if stt_from_cache else "miss",
         )
 
+        t_llm = time.perf_counter()
         corrector = TranscriptCorrector(model=llm_model)
         if corrector.pii_masking:
             corrector.payload_log = RUNS_DIR / "cloud_payloads" / f"{job_id}.jsonl"
@@ -1370,7 +1537,18 @@ def _run_pipeline(
                 llm_cache="hit",
             )
         else:
-            corrected = corrector.correct_result(result)
+            # If Whisper stayed resident and LLM OOMs, free ASR then retry once.
+            try:
+                corrected = corrector.correct_result(result)
+            except Exception as llm_exc:
+                if gpu_policy == "resident" and _cuda_oom_error(llm_exc):
+                    print(f"[gpu] resident OOM during LLM — releasing ASR ({llm_exc})")
+                    stage_timing["stt_oom_fallback"] = True
+                    stage_timing["gpu_policy"] = "resident→swap"
+                    _release_asr(force=True)
+                    corrected = corrector.correct_result(result)
+                else:
+                    raise
             fixed = corrected.get("corrected_turns") or turns
             try:
                 _save_llm_cache(llm_key, corrected, llm_model=llm_model)
@@ -1378,6 +1556,7 @@ def _run_pipeline(
                 pass
             _set_job(job_id, llm_cache="miss")
         write_corrected(tr.LLM_TXT_DIR / audio_path.stem, corrected, source_stem=audio_path.stem)
+        stage_timing["llm_s"] = round(time.perf_counter() - t_llm, 2)
 
         if _abort_if_cancelled():
             return
@@ -1385,6 +1564,7 @@ def _run_pipeline(
         # correct_result() already detected names; a cache hit skipped it.
         if llm_from_cache:
             corrector.prime_pii(fixed)
+        t_score = time.perf_counter()
         reevaluation = reevaluate_call(
             fixed,
             call_category=call_category,
@@ -1393,8 +1573,10 @@ def _run_pipeline(
             corrector=corrector,
             call_id=call_id,
             officer_id=officer_id,
+            officer_name=officer_name,
             force_score=force_stt,
         )
+        stage_timing["score_s"] = round(time.perf_counter() - t_score, 2)
 
         with _jobs_lock:
             meta = _jobs.get(job_id) or {}
@@ -1411,6 +1593,14 @@ def _run_pipeline(
             "score": reevaluation.get("score_cache_key"),
         }
 
+        timing = _finalize_processing_fields(job_id)
+        print(
+            f"[timing] {audio_path.name}: total={timing.get('processing_seconds')}s "
+            f"stt={stage_timing.get('stt_s')}s llm={stage_timing.get('llm_s')}s "
+            f"score={stage_timing.get('score_s')}s unload={stage_timing.get('ollama_unload_s')}s "
+            f"policy={stage_timing.get('gpu_policy')} "
+            f"cache stt/llm/score={stt_flag}/{llm_flag}/{score_flag}"
+        )
         _set_job(
             job_id,
             status="done",
@@ -1418,6 +1608,8 @@ def _run_pipeline(
             progress=1.0,
             message=reevaluation.get("classification_label") or "Complete",
             cache_keys=cache_keys,
+            stage_timing=stage_timing,
+            **timing,
             result={
                 "file": audio_path.name,
                 "source_name": source_name,
@@ -1432,11 +1624,18 @@ def _run_pipeline(
                 "reevaluation": reevaluation,
                 # Keep light CX summary text from AI if present
                 "bullets": [],
+                "processing_seconds": timing.get("processing_seconds"),
+                "processing_label": timing.get("processing_label"),
+                "stage_timing": stage_timing,
             },
             audit={
                 "criteria_version": reevaluation.get("criteria_version"),
                 "classification": reevaluation.get("classification"),
-                "processed_at": datetime.now(timezone.utc).isoformat(),
+                "processed_at": timing.get("processing_finished_at")
+                or datetime.now(timezone.utc).isoformat(),
+                "processing_seconds": timing.get("processing_seconds"),
+                "processing_label": timing.get("processing_label"),
+                "stage_timing": stage_timing,
                 "stt_cache": stt_flag,
                 "llm_cache": llm_flag,
                 "score_cache": score_flag,
@@ -1450,6 +1649,7 @@ def _run_pipeline(
     except Exception as exc:
         if _job_cancelled(job_id):
             return
+        timing = _finalize_processing_fields(job_id)
         _set_job(
             job_id,
             status="error",
@@ -1457,15 +1657,32 @@ def _run_pipeline(
             progress=1.0,
             message=str(exc),
             error=traceback.format_exc()[-2000:],
+            **timing,
         )
 
 
 @app.on_event("startup")
-def _startup_eval_queue() -> None:
-    """Recover any queued jobs and start the single global worker."""
+def _startup() -> None:
+    """Start bundled Ollama if needed, then recover the eval queue."""
+    try:
+        from api.ollama_bundle import bootstrap_on_app_start
+
+        bootstrap_on_app_start()
+    except Exception:
+        traceback.print_exc()
     _ensure_eval_worker()
     try:
         _recover_eval_queue()
+    except Exception:
+        traceback.print_exc()
+
+
+@app.on_event("shutdown")
+def _shutdown() -> None:
+    try:
+        from api.ollama_bundle import stop_if_started
+
+        stop_if_started()
     except Exception:
         traceback.print_exc()
 
@@ -1475,18 +1692,37 @@ def health():
     with _eval_queue_lock:
         active = _eval_active_job_id
         pending = len(_eval_queue)
-    return {"ok": True, "eval_active": active, "eval_queued": pending}
+    ollama: dict[str, Any] = {"configured": False}
+    try:
+        from api.ollama_bundle import is_ollama_up, model_present, ollama_base_url
+
+        if (os.getenv("LLM_BACKEND") or "ollama").strip().lower() == "ollama":
+            up = is_ollama_up()
+            ollama = {
+                "configured": True,
+                "url": ollama_base_url(),
+                "up": up,
+                "model": os.getenv("LLM_MODEL", "qwen3.8:27b-iq4xs"),
+                "model_ready": model_present() if up else False,
+            }
+    except Exception as exc:
+        ollama = {"configured": True, "error": str(exc)}
+    return {"ok": True, "eval_active": active, "eval_queued": pending, "ollama": ollama}
 
 
 @app.get("/api/options")
 def options():
-    from api.criteria import CALL_CATEGORIES, list_templates
+    from api.criteria import CALL_CATEGORIES, get_store_meta, list_templates
 
     default_llm = os.getenv("LLM_MODEL", LLM_OPTIONS[0]["id"])
+    meta = get_store_meta()
     return {
         "stt": STT_OPTIONS,
         "llm": LLM_OPTIONS,
-        "call_categories": CALL_CATEGORIES,
+        "call_categories": [
+            {**c, "version": meta.get("version")} for c in CALL_CATEGORIES
+        ],
+        "criteria_meta": meta,
         "criteria_templates": [
             {
                 "category": t["category"],
@@ -1509,6 +1745,97 @@ def options():
     }
 
 
+class CriteriaParamBody(BaseModel):
+    name: str
+    rule: str
+    max_points: float
+    allow_na: bool = False
+    id: str | None = None
+
+
+class CriteriaParamPatch(BaseModel):
+    name: str | None = None
+    rule: str | None = None
+    max_points: float | None = None
+    allow_na: bool | None = None
+
+
+class CriteriaRuleReviewBody(BaseModel):
+    name: str
+    rule: str
+    max_points: float = 10
+    allow_na: bool = False
+
+
+@app.get("/api/criteria")
+def criteria_list():
+    from api.criteria import get_store_meta, list_templates
+
+    return {"meta": get_store_meta(), "templates": list_templates()}
+
+
+@app.post("/api/criteria/{category}/parameters")
+def criteria_add_parameter(category: str, body: CriteriaParamBody):
+    from api.criteria import add_parameter
+
+    try:
+        return add_parameter(
+            category,
+            name=body.name,
+            rule=body.rule,
+            max_points=body.max_points,
+            allow_na=body.allow_na,
+            param_id=body.id,
+        )
+    except KeyError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.patch("/api/criteria/{category}/parameters/{param_id}")
+def criteria_update_parameter(category: str, param_id: str, body: CriteriaParamPatch):
+    from api.criteria import update_parameter
+
+    try:
+        return update_parameter(
+            category,
+            param_id,
+            name=body.name,
+            rule=body.rule,
+            max_points=body.max_points,
+            allow_na=body.allow_na,
+        )
+    except KeyError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.delete("/api/criteria/{category}/parameters/{param_id}")
+def criteria_delete_parameter(category: str, param_id: str):
+    from api.criteria import delete_parameter
+
+    try:
+        return delete_parameter(category, param_id)
+    except KeyError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/criteria/review-rule")
+def criteria_review_rule(body: CriteriaRuleReviewBody):
+    from api.criteria import review_parameter_rule
+
+    return review_parameter_rule(
+        name=body.name,
+        rule=body.rule,
+        max_points=body.max_points,
+        allow_na=body.allow_na,
+    )
+
+
 @app.post("/api/analyze")
 async def analyze(
     file: UploadFile = File(...),
@@ -1516,6 +1843,7 @@ async def analyze(
     llm_model: str = Form(""),
     call_id: str = Form(""),
     officer_id: str = Form(""),
+    officer_name: str = Form(""),
     call_category: str = Form("inbound"),
     qacc_overall: str = Form(""),
     qacc_scores: str = Form("{}"),
@@ -1531,6 +1859,7 @@ async def analyze(
     call_category = (call_category or "inbound").strip().lower()
     call_id = (call_id or "").strip() or Path(file.filename or "call").stem
     officer_id = (officer_id or "").strip() or "unknown"
+    officer_name = (officer_name or "").strip()
     force = str(force_stt or "").strip().lower() in {"1", "true", "yes", "on"}
 
     overall: float | None = None
@@ -1562,6 +1891,7 @@ async def analyze(
         "llm_model": llm_model,
         "call_id": call_id,
         "officer_id": officer_id,
+        "officer_name": officer_name,
         "call_category": call_category,
         "qacc_overall": overall,
         "qacc_scores": scores,
@@ -1583,6 +1913,7 @@ async def analyze(
         llm_model=llm_model,
         call_id=call_id,
         officer_id=officer_id,
+        officer_name=officer_name,
         call_category=call_category,
         evaluation_date=(evaluation_date or "").strip() or None,
         qacc_overall=overall,
@@ -1608,6 +1939,7 @@ async def analyze_batch(
     llm_model: str = Form(""),
     call_category: str = Form("inbound"),
     officer_id: str = Form(""),
+    officer_name: str = Form(""),
     qacc_overall: str = Form(""),
     qacc_scores: str = Form("{}"),
     force_stt: str = Form("false"),
@@ -1624,6 +1956,7 @@ async def analyze_batch(
     llm_model = (llm_model or os.getenv("LLM_MODEL") or LLM_OPTIONS[0]["id"]).strip()
     default_category = (call_category or "inbound").strip().lower()
     default_officer = (officer_id or "").strip()
+    default_officer_name = (officer_name or "").strip()
     force = str(force_stt or "").strip().lower() in {"1", "true", "yes", "on"}
     strict = str(require_complete_intake or "true").strip().lower() in {"1", "true", "yes", "on"}
 
@@ -1646,6 +1979,7 @@ async def analyze_batch(
             label="defaults",
             call_id="batch-default",
             officer_id=default_officer,
+            officer_name=default_officer_name,
             call_category=default_category,
             qacc_overall=default_overall,
             qacc_scores=default_scores,
@@ -1670,6 +2004,7 @@ async def analyze_batch(
         category = str(meta.get("call_category") or default_category).strip().lower()
         call_id = str(meta.get("call_id") or ("" if has_manifest else Path(display).stem)).strip()
         officer = str(meta.get("officer_id") or default_officer).strip()
+        officer_nm = str(meta.get("officer_name") or default_officer_name).strip()
 
         overall = default_overall
         if meta.get("qacc_overall") is not None and str(meta.get("qacc_overall")).strip() != "":
@@ -1693,6 +2028,7 @@ async def analyze_batch(
                     "source_name",
                     "call_id",
                     "officer_id",
+                    "officer_name",
                     "call_category",
                     "qacc_overall",
                     "qacc_scores",
@@ -1711,6 +2047,7 @@ async def analyze_batch(
                 label=display,
                 call_id=call_id or Path(display).stem,
                 officer_id=officer,
+                officer_name=officer_nm,
                 call_category=category,
                 qacc_overall=overall,
                 qacc_scores=scores,
@@ -1735,6 +2072,7 @@ async def analyze_batch(
             "llm_model": llm_model,
             "call_id": call_id,
             "officer_id": officer,
+            "officer_name": officer_nm,
             "call_category": category,
             "qacc_overall": overall,
             "qacc_scores": scores,
@@ -1752,6 +2090,7 @@ async def analyze_batch(
             llm_model=llm_model,
             call_id=call_id,
             officer_id=officer,
+            officer_name=officer_nm,
             call_category=category,
             qacc_overall=overall,
             force_stt=force,
@@ -1770,6 +2109,7 @@ async def analyze_batch(
                 "source_name": display,
                 "call_id": call_id,
                 "officer_id": officer,
+                "officer_name": officer_nm,
                 "call_category": category,
             }
         )
@@ -2123,9 +2463,6 @@ def _purge_run_artifacts(job_id: str, job: dict[str, Any] | None = None) -> dict
             for folder in (
                 ROOT / "stt_output" / "transcripts",
                 ROOT / "llm_output" / "transcripts",
-                ROOT / "stt_moss" / "transcripts",
-                ROOT / "stt_gemma" / "transcripts",
-                ROOT / "stt_wav2vec2" / "transcripts",
             ):
                 if not folder.is_dir():
                     continue
@@ -2171,8 +2508,7 @@ def _purge_run_artifacts(job_id: str, job: dict[str, Any] | None = None) -> dict
     return removed
 
 
-@app.delete("/api/runs/{job_id}")
-def delete_run(job_id: str):
+def _delete_one_run(job_id: str) -> dict[str, Any]:
     path = _run_path(job_id)
     job = _load_job(job_id)
     if not path.is_file() and not job:
@@ -2190,6 +2526,61 @@ def delete_run(job_id: str):
         _jobs.pop(job_id, None)
     _sync_batch_progress(str(batch_id) if batch_id else None)
     return {"ok": True, "id": job_id, "removed": removed}
+
+
+@app.delete("/api/runs/{job_id}")
+def delete_run(job_id: str):
+    return _delete_one_run(job_id)
+
+
+class DeleteRunsBody(BaseModel):
+    ids: list[str] = Field(default_factory=list)
+
+
+@app.post("/api/runs/delete")
+def delete_runs_bulk(body: DeleteRunsBody):
+    """Delete multiple sessions in one request. Missing ids are skipped."""
+    ids = [str(i).strip() for i in (body.ids or []) if str(i).strip()]
+    # Preserve order, drop dupes
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for job_id in ids:
+        if job_id in seen:
+            continue
+        seen.add(job_id)
+        ordered.append(job_id)
+    if not ordered:
+        raise HTTPException(400, "No run ids provided")
+    if len(ordered) > 200:
+        raise HTTPException(400, "Too many ids (max 200)")
+
+    deleted: list[str] = []
+    missing: list[str] = []
+    errors: list[dict[str, str]] = []
+    for job_id in ordered:
+        path = _run_path(job_id)
+        job = _load_job(job_id)
+        if not path.is_file() and not job:
+            missing.append(job_id)
+            continue
+        try:
+            _delete_one_run(job_id)
+            deleted.append(job_id)
+        except HTTPException as exc:
+            if exc.status_code == 404:
+                missing.append(job_id)
+            else:
+                errors.append({"id": job_id, "detail": str(exc.detail)})
+        except Exception as exc:  # noqa: BLE001 — report per-id, keep going
+            errors.append({"id": job_id, "detail": str(exc)})
+
+    return {
+        "ok": len(errors) == 0,
+        "deleted": deleted,
+        "missing": missing,
+        "errors": errors,
+        "count": len(deleted),
+    }
 
 
 def _parse_iso(value: Any) -> datetime | None:
@@ -2227,6 +2618,42 @@ def _tat_seconds(created_at: Any, updated_at: Any) -> float | None:
     if secs < 0:
         return None
     return secs
+
+
+def _processing_seconds_for_job(job: dict[str, Any] | None) -> float | None:
+    """Prefer explicit processing_* fields (excludes queue wait); else None."""
+    if not job:
+        return None
+    raw = job.get("processing_seconds")
+    if raw is not None:
+        try:
+            secs = float(raw)
+            return secs if secs >= 0 else None
+        except (TypeError, ValueError):
+            pass
+    started = _parse_iso(job.get("processing_started_at"))
+    ended = _parse_iso(job.get("processing_finished_at") or job.get("updated_at"))
+    if not started or not ended:
+        return None
+    secs = (ended - started).total_seconds()
+    return secs if secs >= 0 else None
+
+
+def _finalize_processing_fields(job_id: str) -> dict[str, Any]:
+    """Stamp processing_finished_at + processing_seconds from worker start."""
+    job = _load_job(job_id) or {}
+    finished = datetime.now(timezone.utc).isoformat()
+    started = _parse_iso(job.get("processing_started_at"))
+    end = _parse_iso(finished)
+    secs: float | None = None
+    if started and end:
+        secs = max(0.0, (end - started).total_seconds())
+    fields: dict[str, Any] = {
+        "processing_finished_at": finished,
+        "processing_seconds": round(secs, 1) if secs is not None else None,
+        "processing_label": _fmt_duration(secs),
+    }
+    return fields
 
 
 def _fmt_duration(seconds: float | None) -> str | None:
@@ -2382,7 +2809,10 @@ def _build_mis_payload() -> dict[str, Any]:
 
         created_at = data.get("created_at")
         updated_at = data.get("updated_at")
-        tat = _tat_seconds(created_at, updated_at)
+        # Prefer pure processing time (excludes batch queue wait); fall back to wall TAT.
+        proc = _processing_seconds_for_job(data)
+        wall = _tat_seconds(created_at, updated_at)
+        tat = proc if proc is not None else wall
         if tat is not None:
             tat_secs.append(tat)
 
@@ -2402,6 +2832,7 @@ def _build_mis_payload() -> dict[str, Any]:
             "call_id": call_id,
             "source_name": source_name,
             "officer_id": reeval.get("officer_id") or data.get("officer_id"),
+            "officer_name": reeval.get("officer_name") or data.get("officer_name"),
             "call_category": reeval.get("call_category") or data.get("call_category"),
             "qacc_overall": qacc,
             "ai_overall": ai,
@@ -2414,6 +2845,13 @@ def _build_mis_payload() -> dict[str, Any]:
             "confirmed_score": reeval.get("confirmed_score"),
             "tat_seconds": round(tat, 1) if tat is not None else None,
             "tat_label": _fmt_duration(tat),
+            "processing_seconds": round(proc, 1) if proc is not None else None,
+            "processing_label": _fmt_duration(proc) if proc is not None else None,
+            "queue_wait_seconds": (
+                round(wall - proc, 1)
+                if wall is not None and proc is not None and wall >= proc
+                else None
+            ),
             "created_at": created_at,
             "updated_at": updated_at,
         }
@@ -2492,7 +2930,7 @@ def _build_mis_payload() -> dict[str, Any]:
         ],
         "score_pairs": score_pairs,
         "detail_rows": detail_rows,
-        "recent": runs[:20],
+        "recent": runs,
     }
 
 
@@ -2553,7 +2991,7 @@ def mis_export(format: str = Query("xlsx", pattern="^(csv|xlsx)$")):
         return [
             r.get("call_id") or "",
             r.get("source_name") or "",
-            r.get("officer_id") or "",
+            r.get("officer_name") or r.get("officer_id") or "",
             str(r.get("call_category") or "").replace("_", " ").strip().title(),
             _mis_score(r.get("qacc_overall")),
             _mis_score(r.get("ai_overall")),
@@ -2761,3 +3199,49 @@ def export_run(job_id: str):
         "criteria_version": reeval.get("criteria_version"),
         "processed_at": job.get("updated_at") or job.get("created_at"),
     }
+
+
+def _frontend_index() -> Path:
+    return FRONTEND_DIST / "index.html"
+
+
+def _serve_frontend_file(full_path: str) -> FileResponse:
+    """Serve a built SPA asset, or index.html for client-side routes."""
+    index = _frontend_index()
+    if not index.is_file():
+        raise HTTPException(
+            503,
+            "Frontend not built. From repo root: cd frontend && npm run build",
+        )
+    # Never shadow API (defensive — API routes are registered first).
+    rel = (full_path or "").lstrip("/")
+    if rel == "api" or rel.startswith("api/"):
+        raise HTTPException(404, "Not found")
+    if rel:
+        candidate = (FRONTEND_DIST / rel).resolve()
+        try:
+            candidate.relative_to(FRONTEND_DIST.resolve())
+        except ValueError as exc:
+            raise HTTPException(404, "Not found") from exc
+        if candidate.is_file():
+            return FileResponse(candidate)
+    return FileResponse(index)
+
+
+# Production UI: `npm run build` → frontend/dist, served by the same uvicorn process.
+if (FRONTEND_DIST / "assets").is_dir():
+    app.mount(
+        "/assets",
+        StaticFiles(directory=str(FRONTEND_DIST / "assets")),
+        name="frontend-assets",
+    )
+
+
+@app.get("/")
+def serve_spa_root():
+    return _serve_frontend_file("")
+
+
+@app.get("/{full_path:path}")
+def serve_spa(full_path: str):
+    return _serve_frontend_file(full_path)

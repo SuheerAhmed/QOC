@@ -28,7 +28,7 @@ CLASSIFICATIONS = {
 CONFIDENCE_REVIEW_THRESHOLD = 0.55
 # Bump when scoring prompt / rubrics change so score cache invalidates.
 # Bump when scoring prompt / PII-on-cloud behavior changes.
-SCORING_PROMPT_VERSION = "v7-groq-chunked"
+SCORING_PROMPT_VERSION = "v8-hold-na-closing"
 # Groq completion cap (~900) cannot fit a full 9-param evidence JSON in one shot.
 _GROQ_PARAM_CHUNK = 3
 _GROQ_MAX_OUT = 900
@@ -47,6 +47,7 @@ def reevaluate_call(
     corrector: TranscriptCorrector,
     call_id: str | None = None,
     officer_id: str | None = None,
+    officer_name: str | None = None,
     force_score: bool = False,
 ) -> dict[str, Any]:
     """Run FR-03..FR-08 for one call. Returns full re-evaluation payload."""
@@ -58,6 +59,7 @@ def reevaluate_call(
             reason="No usable transcript after STT/LLM correction",
             call_id=call_id,
             officer_id=officer_id,
+            officer_name=officer_name,
             qacc_scores=qacc_scores,
             qacc_overall=qacc_overall,
         )
@@ -125,6 +127,7 @@ def reevaluate_call(
         "schema": "qace_reevaluation_v1",
         "call_id": call_id,
         "officer_id": officer_id,
+        "officer_name": (officer_name or "").strip() or None,
         "call_category": template["category"],
         "call_category_label": template["label"],
         "criteria_version": template["version"],
@@ -349,19 +352,21 @@ ASR / evidence limits (critical — do not punish transcript noise as agent fail
 - Prefer uncertain (low confidence) over zeroing a parameter when the transcript is too
   damaged to judge fairly.
 
-Hold / transfer (allow_na):
-- not_applicable ONLY when the transcript has no hold, wait-on-line, or transfer.
-- If hold/wait/transfer appears (Urdu/English: ہول، ہولڈ، wait، hold، transfer، لائن پر رہیے), the parameter APPLIES.
-- compliant = courtesy hold with permission OR reason OR callback intent
-  (e.g. ہول کرنا سمجھیں گے / پلیز ہول / لائن پر چلانے / کال بیک). Prefer compliant
-  when any clear courtesy phrase is present — do not mark partial for imperfect wording.
-- partial = hold used with no courtesy/permission/reason at all.
+Hold / transfer (allow_na) — decide firmly; avoid uncertain when evidence is clear:
+- not_applicable when the transcript has NO hold, wait-on-line, queue/check-please, or transfer
+  (do NOT use uncertain just because the call is short or Customer ASR is noisy).
+- If hold/wait/transfer/line-please appears (Urdu/English: ہول، ہولڈ، wait، ویٹ، hold،
+  transfer، لائن پر رہیے، کال پر ویٹ، انتظار فرمائیں، چیک کیے جا رہے), the parameter APPLIES.
+- compliant = courtesy hold with permission OR reason OR callback/wait intent.
+  Prefer compliant when any clear courtesy wait/hold phrase is present.
+- partial = hold/transfer used with no courtesy/permission/reason at all.
 - non_compliant = abrupt hang-up/transfer with no courtesy.
+- uncertain ONLY if you cannot tell whether a hold/transfer occurred at all.
 
 active_listening: compliant if agent acknowledges/clarifies the issue at least once; partial only if agent repeatedly ignores or talks over the customer.
 empathy_tone: compliant if overall courteous; partial only for clear impatience/rudeness (one firm redirect alone is NOT enough for partial).
 call_closure: compliant if polite thanks/goodbye or feedback invite; partial only if the call ends abruptly with no closing courtesy. If the final Agent turn is ASR garbage / [unclear] but an earlier clear thanks/goodbye exists, prefer compliant or uncertain — do not non_compliant solely on a mangled last line.
-accuracy_information / process_adherence: judge from clear Agent statements of process/timeline; do not zero solely because nearby Customer ASR is incoherent.
+accuracy_information / process_adherence: judge from clear Agent statements of process/timeline/policy; do not mark uncertain or zero solely because nearby Customer ASR is incoherent or a later line is [unclear]. If the Agent clearly stated a process/result (card timeline, balance, redirect to BISP office, etc.), prefer compliant/partial over uncertain.
 
 {shape}
 """
@@ -752,11 +757,13 @@ def _unable(
     officer_id: str | None,
     qacc_scores: dict[str, Any],
     qacc_overall: float | None,
+    officer_name: str | None = None,
 ) -> dict[str, Any]:
     return {
         "schema": "qace_reevaluation_v1",
         "call_id": call_id,
         "officer_id": officer_id,
+        "officer_name": (officer_name or "").strip() or None,
         "call_category": template["category"],
         "call_category_label": template["label"],
         "criteria_version": template["version"],

@@ -1,255 +1,115 @@
-# QOC — Local Urdu call pipeline
+# QOC — Urdu call QA (UI)
 
-Stages on your machine:
+Local pipeline for Bank Alfalah-style call QA:
 
-1. **Transcript** — Whisper `large-v3` (L/R channels) **or** MOSS-Transcribe-Diarize (full-mix diarize)
-2. **Scrub** (optional) — rule-based text hygiene on STT JSON (no LLM)
-3. **LLM** — dialogue correction + digit recovery → `llm_output/` (OpenRouter or Ollama)
+1. **STT** — Whisper large-v3 (faster-whisper CT2 in `models/whisper-large-v3`)
+2. **LLM** — Qwen3.8 27B IQ4_XS via **bundled Ollama** (`ollama\`, tag `qwen3.8:27b-iq4xs`)
+3. **Score** — QACE parameter re-evaluation + MIS dashboard
 
-### Layout (keep this hierarchy)
+Primary workflow is the **React UI** (upload on Analyze). CLI `input/` is unused.
+
+### Layout
 
 ```
 QOC/
-  input/                 ← drop recordings
-  stt_output/            ← Whisper STT
-  stt_moss/              ← MOSS STT (does not overwrite Whisper)
-  stt_wav2vec2/          ← wav2vec2 Urdu STT
-  stt_gemma/             ← Gemma 4 E2B-IT local ASR
-  llm_output/            ← LLM correction of the current STT engine
-  frontend/              ← React UI (upload → STT → LLM → English bullets)
-  api/                   ← FastAPI for the UI
-  uploads/               ← UI audio uploads
-  third_party/           ← upstream code (MOSS git clone)
-  models/                ← large weights (download yourself; gitignored)
-  transcribe.py          ← pipeline CLI
-  moss_asr.py            ← MOSS adapter
-  llm_correct.py         ← STT → LLM dialogue corrector
+  api/                 ← FastAPI
+  frontend/            ← React UI
+  ollama/              ← portable Ollama runtime (~1.2 GB; model imported on first ensure)
+  models/
+    whisper-large-v3/  ← STT weights
+    qwen3.8-27b-iq4xs/ ← GGUF + Modelfile (source for ollama create)
+  uploads/             ← UI audio
+  runs/                ← completed sessions
+  stt_cache/ llm_cache/ score_cache/
+  .env                 ← local settings (gitignored; see .env.example)
+  start-qoc-stack.ps1  ← start bundled Ollama + verify model
 ```
 
-## Web UI (React)
+## Prerequisites
 
-Upload a call, choose STT + LLM. After correction, the UI shows a full QA report
-(summary, satisfaction, product/nature, key moments, autoscore/coaching, tone,
-verification, handling metrics) plus a QA oversight dashboard. **STT code paths are
-unchanged** — analysis runs only on corrected dialogue + turn timestamps.
+- NVIDIA driver on the host (GPU). **Prod target: NVIDIA A16** (16 GB per GPU; board may expose 4 GPUs)
+- Python 3.11+ on the host (create a fresh `.venv` on prod — **do not** rely on copying `.venv`)
+- **No system Ollama install** — use `ollama\` inside this folder
+- Models + Ollama runtime are offline in the folder; **`pip install` needs network once** (or an offline wheel cache you bring yourself)
+- Node.js only to **rebuild** the UI; not required at runtime if `frontend\dist` is already built
 
-```powershell
-# Terminal 1 — API (from repo root, venv on)
-.\.venv\Scripts\Activate.ps1
-pip install fastapi "uvicorn[standard]" python-multipart
-uvicorn api.main:app --reload --port 8000
+**A16 GPU policy:** keep `GPU_MODEL_POLICY=swap` so Whisper and Qwen never share the 16 GB card. Expect slower wall times than a 24 GB desktop GPU; quality matches if the same weights stay fully on GPU. Check `nvidia-smi` before/after first Force-fresh call. If the board has multiple GPUs, set `CUDA_VISIBLE_DEVICES` to one idle index.
 
-# Terminal 2 — frontend
-cd frontend
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-npm.cmd install
-npm.cmd run dev
-```
+## Production deploy (copy folder → run)
 
-If you already installed once, pull the new chart dependency:
+Copy `QOC` **without** `.venv` (include `ollama\`, `models\`, `frontend\dist`, `.env`).
 
 ```powershell
-cd frontend
-npm.cmd install recharts
-```
+cd C:\path\to\QOC
 
-Open http://localhost:5173 — Vite proxies `/api` to port 8000. Insights tab uses LiveKit-style KPI tiles + charts; Analyze is a session console with header/footer chrome.
-
-## Setup
-
-```powershell
-cd C:\Users\Talha\Desktop\QOC
+# 1) Python env (once per machine — needs pip/network or offline wheels)
 python -m venv .venv
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\.venv\Scripts\Activate.ps1
+# Match your CUDA; example CUDA 12.8:
 pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu128
 pip install -r requirements.txt
-copy .env.example .env
-# Edit .env: set LLM_API_KEY if using OpenRouter
+
+# 2) API + UI (auto-starts bundled Ollama; first boot may import GGUF in background)
+uvicorn api.main:app --host 0.0.0.0 --port 8000
 ```
 
-Put call recordings in `input/` (stereo MP3/WAV).
+Open **http://\<server-ip\>:8000**
 
-## Commands (common)
+On startup the API starts `ollama\ollama.exe serve` if needed and registers `LLM_MODEL` from the local GGUF when missing (background; first time ~minutes / ~15 GB into `ollama\models`). Disable with `OLLAMA_AUTOSTART=false`.
+
+Confirm `.env` has the Config values below. If port `11434` is taken by another Ollama, stop it or change `OLLAMA_HOST`.
+
+### Day-to-day
 
 ```powershell
-# Activate once per shell
+cd C:\path\to\QOC
 .\.venv\Scripts\Activate.ps1
-
-# 1) STT only — Whisper raw input/ → stt_output/transcripts/
-python transcribe.py --transcript --force
-
-# 1b) MOSS diarize → stt_moss/transcripts/  (after weights + moss venv — see below)
-python transcribe.py --engine moss --transcript --force
-
-# 1c) Gemma 4 E2B-IT → stt_gemma/transcripts/  (after weights — see below)
-python transcribe.py --engine gemma --transcript --force
-
-# 2) LLM only — reads current engine's STT JSON → llm_output/transcripts/
-python transcribe.py --llm --force
-
-# Full default pipeline (STT + LLM)
-python transcribe.py --force
-
-# STT then LLM in one go
-python transcribe.py --transcript --llm --force
-
-# Rule-based scrub on existing STT (no models)
-python transcribe.py --scrub
-
-# Rebuild .txt / turns from existing JSON (after code/heuristic changes; no Whisper)
-python transcribe.py --reformat --force
+uvicorn api.main:app --host 0.0.0.0 --port 8000
+# Ollama starts/stops with the API when autostart is on
 ```
 
-### Useful overrides
+Optional manual scripts: `.\ollama\start-ollama.ps1` / `ensure-model.ps1` / `stop-ollama.ps1`
 
-```powershell
-# LLM model override
-python transcribe.py --llm --force --llm-model "qwen3.8:27b-iq4xs"
+### If something fails
 
-# Wav2Vec2 → stt_wav2vec2/transcripts/
-python transcribe.py --engine wav2vec2 --transcript --force
+| Problem | Fix |
+|--------|-----|
+| UI blank / 503 | Build once: `cd frontend && npm.cmd run build` (needs Node) |
+| pip / torch fails | Need network or pre-downloaded wheels; install torch for your CUDA first |
+| Model not ready | Wait for background create, or `.\ollama\ensure-model.ps1`; check `/api/health` → `ollama.model_ready` |
+| Port 11434 busy | Stop other Ollama, or change `OLLAMA_HOST` in `.env` to a free port |
+| CUDA OOM / LLM very slow on A16 | Confirm `GPU_MODEL_POLICY=swap`; free other VRAM users; pin one GPU with `CUDA_VISIBLE_DEVICES`; watch `nvidia-smi` for CPU offload |
+| Wrong GPU on multi-A16 | `nvidia-smi` then set `CUDA_VISIBLE_DEVICES` to a free 16 GB device |
 
-# Gemma 4 E2B-IT → stt_gemma/transcripts/
-python transcribe.py --engine gemma --transcript --force
-```
+### Dev UI (optional)
 
-| Flag | Meaning |
-|------|---------|
-| *(none)* | Defaults from `.env`: transcript on, `LLM_ENABLED` |
-| `--transcript` | Whisper/wav2vec2/moss/gemma STT → engine folder (`stt_output/`, `stt_gemma/`, …) |
-| `--llm` | Correct STT JSON → `llm_output/transcripts/` |
-| `--scrub` | Rule-based ASR text hygiene on STT JSON |
-| `--reformat` | Rebuild turns/`.txt` from STT JSON (no ASR / LLM) |
-| `--force` | Redo even if outputs exist |
-| `--llm-model` | Override `LLM_MODEL` |
-| `--swap-channels` | Swap L/R if layout is reversed |
+Hot reload: `cd frontend && npm.cmd run dev` → http://127.0.0.1:5173 (API still on :8000).
 
-## LLM correction
-
-**Local Ollama (default on this machine — RTX 4090):**
+## Config
 
 ```env
+WHISPER_MODEL=models/whisper-large-v3
 LLM_BACKEND=ollama
 LLM_MODEL=qwen3.8:27b-iq4xs
 OLLAMA_HOST=http://127.0.0.1:11434
-LLM_STRUCTURED_RECOVERY=true
+GPU_MODEL_POLICY=swap
+# CUDA_VISIBLE_DEVICES=0
 ```
 
-```powershell
-# Install from https://ollama.com if needed, then Unsloth UD-IQ4_XS (~14 GB):
-ollama pull hf.co/unsloth/Qwen3.8-27B-GGUF:UD-IQ4_XS
-ollama cp hf.co/unsloth/Qwen3.8-27B-GGUF:UD-IQ4_XS qwen3.8:27b-iq4xs
-# optional faster fallback: ollama pull qwen3:30b-a3b-instruct-2507-q4_K_M
-python transcribe.py --llm --force
-```
+Details: [`ollama/README.md`](ollama/README.md), [`models/README.md`](models/README.md).
 
-Writes **`llm_output/transcripts/<name>.txt`** + `.json` — STT files stay untouched.
+**PII:** masking runs for cloud LLMs only. Local Ollama sends dialogue unmasked.
 
-LLM corrects a **single** STT transcript (no multi-model merge). It uses both speakers and
-earlier/later turns, fixes Agent→Customer display order when stereo clock lag inverts Q/A,
-normalizes digits, and marks junk as `[unclear]`.
-`LLM_STRUCTURED_RECOVERY=true` adds a CNIC/phone/year pass (CNIC group must total **13** digits — it will not invent missing digits).
+## Settings
 
-**OpenRouter (cloud)** — sends transcript text off-machine:
+UI lists other STT/LLM options but they are **locked**. Only Whisper + local Qwen are selectable. Prefer **Cache on** for re-runs; **Force fresh** only for a cold STT/LLM/score pass.
 
-```env
-LLM_BACKEND=openrouter
-LLM_API_BASE=https://openrouter.ai/api/v1
-LLM_API_KEY=sk-or-v1-...
-LLM_MODEL=qwen/qwen3-30b-a3b-instruct-2507
-```
+## Rebuild notes
 
-## Outputs
+| Change | Rebuild frontend? |
+|--------|-------------------|
+| Frontend code | Yes (`cd frontend && npm run build`) then restart uvicorn |
+| Backend only | No |
+| `.env` only | No |
 
-```
-input/                       ← drop stereo recordings here
-
-stt_output/                  ← Whisper large-v3 (raw input/)
-  transcripts/<name>.txt
-  transcripts/<name>.json
-  summary.xlsx
-
-stt_wav2vec2/                ← wav2vec2 Urdu (`--engine wav2vec2`)
-  transcripts/<name>.txt
-  transcripts/<name>.json
-
-stt_gemma/                   ← Gemma 4 E2B-IT (`--engine gemma`)
-  transcripts/<name>.txt
-  transcripts/<name>.json
-
-llm_output/                  ← dialogue LLM + digit recovery
-  transcripts/<name>.txt
-  transcripts/<name>.json
-```
-
-Overrides: `OUTPUT_DIR_STT`, `OUTPUT_DIR_LLM`, `OUTPUT_DIR_WHISPER_URDU`, `OUTPUT_DIR_WAV2VEC2`, `OUTPUT_DIR_GEMMA`.
-
-## MOSS-Transcribe-Diarize (local)
-
-Upstream: [GitHub](https://github.com/OpenMOSS/MOSS-Transcribe-Diarize) · [HF](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize)
-
-**You download weights** (not committed):
-
-```powershell
-cd C:\Users\Talha\Desktop\QOC
-pip install -U "huggingface_hub[cli]"
-hf download OpenMOSS-Team/MOSS-Transcribe-Diarize --local-dir models\MOSS-Transcribe-Diarize
-```
-
-**Reuse the existing QOC `.venv`** (already has Torch 2.11 + Transformers 5.x — no second Torch download):
-
-```powershell
-cd C:\Users\Talha\Desktop\QOC
-.\.venv\Scripts\Activate.ps1
-pip install -e third_party\MOSS-Transcribe-Diarize --no-deps
-# only if missing: pip install "av>=14" "soxr>=0.5" fastapi uvicorn python-multipart
-```
-
-Run STT (preferred helper; writes Agent/Customer from S01/S02):
-
-```powershell
-python run_moss_stt.py --force
-# or: python transcribe.py --engine moss --transcript --force
-```
-
-Outputs → `stt_moss/transcripts/`. Whisper stays in `stt_output/`.
-
-## Gemma 4 E2B-IT (local audio ASR)
-
-Multimodal Google model with native speech recognition. Weights (~10 GB):
-
-```powershell
-cd C:\Users\Talha\Desktop\QOC
-.\.venv\Scripts\Activate.ps1
-hf download google/gemma-4-E2B-it --local-dir models\gemma-4-E2B-it
-```
-
-```powershell
-python transcribe.py --engine gemma --transcript --force
-```
-
-Outputs → `stt_gemma/transcripts/`. Audio clips are capped at ~28 s (Gemma limit is 30 s); stereo is still L/R like Whisper.
-
-## How STT works
-
-**Whisper (default)**
-- Decode stereo → **left = Agent**, **right = Customer**
-- Whisper runs **twice** (one mono channel each)
-- Segments sorted, scrubbed, rate-clamped, merged, overlap-reconstructed
-
-**MOSS (`--engine moss`)**
-- Full-mix diarize in one pass (no L/R split)
-- Maps `[S01]`/`[S02]` → Agent/Customer (`MOSS_S01` / `MOSS_S02` in `.env`)
-
-**Gemma (`--engine gemma`)**
-- Stereo L/R like Whisper (Agent / Customer)
-- Silence-split into ≤28 s mono clips, then multimodal ASR prompt per clip
-
-## Quality notes
-
-- Rough field accuracy on reviewed QOC calls: **~65–70 / 100** overall (Agent clearer; Customer phone + overlap weaker). Not formal WER.
-- Long hold silence correctly yields no turns
-- Fast overlapping speech after hold is the hardest case — `ASR_MAX_WORDS_PER_SEC` avoids crushing long answers into 1s crumbs; keep `WHISPER_MAX_SPEECH_S=6` (raising it fragmented turns)
-- LLM must not invent CNIC/amounts; always spot-check digits
-- Set `LLM_ENABLED=false` for STT-only default `python transcribe.py`
+Built assets live in `frontend/dist` and are served by FastAPI at `/`.

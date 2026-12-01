@@ -1,0 +1,211 @@
+{
+  "revision": 8,
+  "version": "qace-v8",
+  "updated_at": "2026-11-25T06:56:51Z",
+  "categories": {
+    "inbound": {
+      "label": "Inbound",
+      "parameters": [
+        {
+          "name": "Greeting and opening",
+          "max_points": 5.0,
+          "rule": "Agent greets the customer, states name/department, and offers assistance.",
+          "id": "greeting_opening",
+          "allow_na": false
+        },
+        {
+          "name": "Customer verification / KYC",
+          "max_points": 15.0,
+          "rule": "Agent verifies required identity details (e.g. name, CNIC, DOB, account) before sensitive actions.",
+          "id": "verification_kyc",
+          "allow_na": false
+        },
+        {
+          "name": "Active listening & understanding",
+          "max_points": 10.0,
+          "rule": "Agent acknowledges the request, clarifies when needed, and restates understanding.",
+          "id": "active_listening",
+          "allow_na": false
+        },
+        {
+          "name": "Process & policy adherence",
+          "max_points": 20.0,
+          "rule": "Agent follows the approved process for the product/issue and does not give incorrect policy advice.",
+          "id": "process_adherence",
+          "allow_na": false
+        },
+        {
+          "name": "Accuracy of information",
+          "max_points": 15.0,
+          "rule": "Information provided is correct, complete, and aligned with bank guidelines.",
+          "id": "accuracy_information",
+          "allow_na": false
+        },
+        {
+          "name": "Empathy & professional tone",
+          "max_points": 10.0,
+          "rule": "Agent remains courteous, calm, and empathetic throughout the call.",
+          "id": "empathy_tone",
+          "allow_na": false
+        },
+        {
+          "name": "Hold / transfer handling",
+          "max_points": 10.0,
+          "rule": "If hold/transfer is used, agent seeks permission, explains reason, and returns appropriately. N/A if unused.",
+          "allow_na": true,
+          "id": "hold_transfer"
+        },
+        {
+          "name": "Resolution & ownership",
+          "max_points": 10.0,
+          "rule": "Agent owns the issue, provides next steps/timeline, or correctly escalates with a reference.",
+          "id": "resolution_ownership",
+          "allow_na": false
+        },
+        {
+          "name": "Call closure",
+          "max_points": 5.0,
+          "rule": "Agent summarizes, asks if further help is needed, and closes politely.",
+          "id": "call_closure",
+          "allow_na": false
+        }
+      ]
+    },
+    "outbound": {
+      "label": "Outbound",
+      "parameters": [
+        {
+          "name": "Greeting & opening",
+          "max_points": 5.0,
+          "rule": "Agent greets the customer, states name/department, and offers assistance.",
+          "id": "greeting_opening",
+          "allow_na": false
+        },
+        {
+          "name": "Purpose disclosure",
+          "max_points": 10.0,
+          "rule": "Agent clearly states the purpose of the outbound call and obtains consent to continue where required.",
+          "id": "disclosure_purpose",
+          "allow_na": false
+        },
+        {
+          "name": "Customer verification / KYC",
+          "max_points": 15.0,
+          "rule": "Agent verifies required identity details (e.g. name, CNIC, DOB, account) before sensitive actions.",
+          "id": "verification_kyc",
+          "allow_na": false
+        },
+        {
+          "name": "Active listening & understanding",
+          "max_points": 10.0,
+          "rule": "Agent acknowledges the request, clarifies when needed, and restates understanding.",
+          "id": "active_listening",
+          "allow_na": false
+        },
+        {
+          "name": "Process & policy adherence",
+          "max_points": 20.0,
+          "rule": "Agent follows the approved process for the product/issue and does not give incorrect policy advice.",
+          "id": "process_adherence",
+          "allow_na": false
+        },
+        {
+          "name": "Accuracy of information",
+          "max_points": 15.0,
+          "rule": "Information provided is correct, complete, and aligned with bank guidelines.",
+          "id": "accuracy_information",
+          "allow_na": false
+        },
+        {
+          "name": "Empathy & professional tone",
+          "max_points": 10.0,
+          "rule": "Agent remains courteous, calm, and empathetic throughout the call.",
+          "id": "empathy_tone",
+          "allow_na": false
+        },
+        {
+          "name": "Hold / transfer handling",
+          "max_points": 10.0,
+          "rule": "If hold/transfer is used, agent seeks permission, explains reason, and returns appropriately. N/A if unused.",
+          "allow_na": true,
+          "id": "hold_transfer"
+        },
+        {
+          "name": "Resolution & ownership",
+          "max_points": 10.0,
+          "rule": "Agent owns the issue, provides next steps/timeline, or correctly escalates with a reference.",
+          "id": "resolution_ownership",
+          "allow_na": false
+        },
+        {
+          "name": "Call closure",
+          "max_points": 5.0,
+          "rule": "Agent summarizes, asks if further help is needed, and closes politely.",
+          "id": "call_closure",
+          "allow_na": false
+        }
+      ]
+    },
+    "online_authorization": {
+      "label": "Online authorization",
+      "parameters": [
+        {
+          "name": "Customer verification / KYC",
+          "max_points": 15.0,
+          "rule": "Agent verifies required identity details (e.g. name, CNIC, DOB, account) before sensitive actions.",
+          "id": "verification_kyc",
+          "allow_na": false
+        },
+        {
+          "name": "Authorization challenge",
+          "max_points": 15.0,
+          "rule": "Agent correctly challenges/authenticates the transaction and confirms customer consent.",
+          "id": "auth_challenge",
+          "allow_na": false
+        },
+        {
+          "name": "Fraud / risk handling",
+          "max_points": 10.0,
+          "rule": "Agent handles suspected fraud/risk cues per policy and does not approve unsafe actions.",
+          "allow_na": true,
+          "id": "fraud_alert_handling"
+        },
+        {
+          "name": "Process & policy adherence",
+          "max_points": 20.0,
+          "rule": "Agent follows the approved process for the product/issue and does not give incorrect policy advice.",
+          "id": "process_adherence",
+          "allow_na": false
+        },
+        {
+          "name": "Accuracy of information",
+          "max_points": 15.0,
+          "rule": "Information provided is correct, complete, and aligned with bank guidelines.",
+          "id": "accuracy_information",
+          "allow_na": false
+        },
+        {
+          "name": "Empathy & professional tone",
+          "max_points": 10.0,
+          "rule": "Agent remains courteous, calm, and empathetic throughout the call.",
+          "id": "empathy_tone",
+          "allow_na": false
+        },
+        {
+          "name": "Resolution & ownership",
+          "max_points": 10.0,
+          "rule": "Agent owns the issue, provides next steps/timeline, or correctly escalates with a reference.",
+          "id": "resolution_ownership",
+          "allow_na": false
+        },
+        {
+          "name": "Call closure",
+          "max_points": 5.0,
+          "rule": "Agent summarizes, asks if further help is needed, and closes politely.",
+          "id": "call_closure",
+          "allow_na": false
+        }
+      ]
+    }
+  }
+}

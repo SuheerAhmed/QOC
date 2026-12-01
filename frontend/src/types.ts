@@ -51,6 +51,7 @@ export type Reevaluation = {
   schema?: string;
   call_id?: string | null;
   officer_id?: string | null;
+  officer_name?: string | null;
   call_category?: string;
   call_category_label?: string;
   criteria_version?: string;
@@ -92,6 +93,8 @@ export type JobResult = {
   dialogue?: string;
   turn_count?: number;
   reevaluation?: Reevaluation;
+  processing_seconds?: number | null;
+  processing_label?: string | null;
 };
 
 export type Job = {
@@ -105,12 +108,27 @@ export type Job = {
   llm_model?: string;
   call_id?: string;
   officer_id?: string;
+  officer_name?: string;
   call_category?: string;
   batch_id?: string | null;
   batch_index?: number | null;
   batch_total?: number | null;
   result?: JobResult | null;
   error?: string | null;
+};
+
+export type AiHighlightItem = {
+  name: string;
+  outcome?: string;
+  note?: string;
+  score?: number | null;
+  max_points?: number | null;
+};
+
+export type AiHighlights = {
+  summary?: string;
+  positive?: AiHighlightItem[];
+  negative?: AiHighlightItem[];
 };
 
 export type RunSummary = {
@@ -123,12 +141,15 @@ export type RunSummary = {
   file?: string;
   call_id?: string;
   officer_id?: string;
+  officer_name?: string;
   call_category?: string;
   stt_engine?: string;
   llm_model?: string;
   turn_count?: number;
   created_at?: string;
   updated_at?: string;
+  processing_seconds?: number | null;
+  processing_label?: string | null;
   classification?: string;
   classification_label?: string;
   qacc_overall?: number | null;
@@ -138,6 +159,7 @@ export type RunSummary = {
   review_status?: string;
   provisional?: boolean;
   discrepancy_count?: number;
+  ai_highlights?: AiHighlights | null;
   batch_id?: string | null;
   batch_index?: number | null;
   batch_total?: number | null;
@@ -163,6 +185,7 @@ export type ScorePair = {
   call_id?: string | null;
   source_name?: string;
   officer_id?: string | null;
+  officer_name?: string | null;
   call_category?: string | null;
   qacc_overall?: number | null;
   ai_overall?: number | null;
@@ -173,6 +196,9 @@ export type ScorePair = {
   review_status?: string;
   tat_seconds?: number | null;
   tat_label?: string | null;
+  processing_seconds?: number | null;
+  processing_label?: string | null;
+  queue_wait_seconds?: number | null;
 };
 
 export type Dashboard = {

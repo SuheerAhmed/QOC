@@ -1,0 +1,31 @@
+1. Mount Drive
+In the first cell:
+
+
+from google.colab import drive
+drive.mount('/content/drive')
+Run it → click the link → sign in with the same Gmail → paste the code → allow access.
+
+2. Find 1.png
+If you’re not sure of the path:
+
+
+!find /content/drive/MyDrive -name "1.png" 2>/dev/null
+Typical path if it’s in Drive root:
+
+/content/drive/MyDrive/1.png
+
+3. Download to the machine where the browser is open
+
+from google.colab import files
+files.download('/content/drive/MyDrive/1.png')
+(Use the real path from step 2 if it’s in a folder.)
+
+Colab should prompt a browser download → file goes to that PC’s Downloads folder.
+
+Quick check: If mount fails, upload isn’t needed for this test — you can also drag 1.png into Colab’s left Files panel, then:
+
+
+from google.colab import files
+files.download('/content/1.png')
+That still proves “Colab → this computer” download works.
