@@ -150,16 +150,17 @@ function validateRowContent(
   const category = String(row.call_category || "").trim().toLowerCase();
   const overall = parseOverall(row.qacc_overall);
 
-  if (!callId) errs.push(`${label}: call_id is required`);
-  if (!officer) errs.push(`${label}: officer_id is required`);
-  if (!officerName) errs.push(`${label}: officer_name is required`);
-  if (!category) errs.push(`${label}: call_category is required`);
-  else if (!CATEGORIES.has(category)) {
+  if (callId && callId.length > 80) errs.push(`${label}: call_id is too long`);
+  if (officer.length > 80) errs.push(`${label}: officer_id is too long`);
+  if (officerName.length > 120) errs.push(`${label}: officer_name is too long`);
+  if (category && !CATEGORIES.has(category)) {
     errs.push(
       `${label}: call_category must be inbound, outbound, or online_authorization (got “${category}”)`
     );
   }
-  if (overall === null) errs.push(`${label}: qacc_overall must be a number 0–100`);
+  if (row.qacc_overall != null && String(row.qacc_overall).trim() !== "" && overall === null) {
+    errs.push(`${label}: qacc_overall must be a number 0–100`);
+  }
 
   const tmpl = templateFor(category, templates);
   const scoresRaw =
@@ -170,9 +171,10 @@ function validateRowContent(
   for (const p of tmpl?.parameters || []) {
     if (p.allow_na) continue;
     const raw = scoresRaw[p.id];
+    if (raw == null || String(raw).trim() === "") continue;
     const parsed = scoreFromRaw(raw, p.max_points);
-    if (!parsed.ok) {
-      errs.push(`${label}: ${p.id} is required (0–${p.max_points})`);
+    if (!parsed.ok && parsed.reason !== "missing") {
+      errs.push(`${label}: ${p.id} must be 0–${p.max_points}`);
     }
   }
   return errs;
@@ -219,25 +221,13 @@ export function validateBatchManifest(
 
 /** Defaults form complete enough to run batch without a manifest. */
 export function validateBatchDefaults(
-  officerId: string,
-  officerName: string,
   callCategory: string,
-  qaccOverall: string,
-  paramScores: Record<string, string>,
   templates: CriteriaTemplate[]
 ): { ok: boolean; errors: string[] } {
   const errors: string[] = [];
-  if (!officerId.trim()) errors.push("Officer ID is required");
-  if (!officerName.trim()) errors.push("Officer name is required");
   if (!CATEGORIES.has(callCategory)) errors.push("Call category is required");
-  const overall = parseOverall(qaccOverall);
-  if (overall === null) errors.push("Overall QACC score (0–100) is required");
-
-  const tmpl = templateFor(callCategory, templates);
-  for (const p of tmpl?.parameters || []) {
-    if (p.allow_na) continue;
-    const parsed = scoreFromRaw(paramScores[p.id], p.max_points);
-    if (!parsed.ok) errors.push(`${p.name} score is required (0–${p.max_points})`);
+  if (!templateFor(callCategory, templates) && templates.length) {
+    errors.push("Call category is required");
   }
   return { ok: errors.length === 0, errors };
 }

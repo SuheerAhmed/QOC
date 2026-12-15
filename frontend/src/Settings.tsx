@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import ConfirmDialog from "./ConfirmDialog";
+import { apiFetch } from "./publicPath";
 import type { CriteriaParam, CriteriaTemplate, Option } from "./types";
 
 /** Demo lock — only these pipeline models are selectable. */
@@ -87,22 +88,13 @@ export default function Settings({
   const sttMeta = sttOptions.find((o) => o.id === stt);
   const llmMeta = llmOptions.find((o) => o.id === llm);
 
-  const categories = useMemo(
-    () =>
-      templates.length
-        ? templates
-        : [
-            { category: "inbound", label: "Inbound", version: "", parameters: [] },
-            { category: "outbound", label: "Outbound", version: "", parameters: [] },
-            {
-              category: "online_authorization",
-              label: "Online authorization",
-              version: "",
-              parameters: [],
-            },
-          ],
-    [templates]
-  );
+  const categories = useMemo(() => {
+    const source = templates.length
+      ? templates
+      : [{ category: "inbound", label: "Scorecard", version: "", parameters: [] }];
+    const inbound = source.find((t) => t.category === "inbound") || source[0];
+    return [{ ...inbound, label: "Scorecard" }];
+  }, [templates]);
 
   const [cat, setCat] = useState(categories[0]?.category || "inbound");
   const active = categories.find((t) => t.category === cat) || categories[0];
@@ -117,13 +109,23 @@ export default function Settings({
   const [pendingDelete, setPendingDelete] = useState<CriteriaParam | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const formRef = useRef<HTMLDivElement | null>(null);
-  type PanelKey = "stt" | "llm" | "cache" | "criteria";
+  type PanelKey = "stt" | "llm" | "cache" | "script" | "criteria";
   const [openPanels, setOpenPanels] = useState<Record<PanelKey, boolean>>({
-    stt: true,
+    stt: false,
     llm: false,
     cache: false,
+    script: false,
     criteria: false,
   });
+  const [scriptText, setScriptText] = useState("");
+  const [scriptMsg, setScriptMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    apiFetch("/api/script")
+      .then((res) => res.json())
+      .then((data) => setScriptText(String(data.text || "")))
+      .catch(() => setScriptText(""));
+  }, []);
 
   useEffect(() => {
     if (!categories.some((t) => t.category === cat) && categories[0]) {
@@ -294,7 +296,7 @@ export default function Settings({
         adding || !editingId
           ? `/api/criteria/${encodeURIComponent(cat)}/parameters`
           : `/api/criteria/${encodeURIComponent(cat)}/parameters/${encodeURIComponent(editingId)}`;
-      const res = await fetch(url, {
+      const res = await apiFetch(url, {
         method: adding || !editingId ? "POST" : "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
@@ -328,7 +330,7 @@ export default function Settings({
     setErr(null);
     setMsg(null);
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/criteria/${encodeURIComponent(cat)}/parameters/${encodeURIComponent(p.id)}`,
         { method: "DELETE" }
       );
@@ -357,7 +359,7 @@ export default function Settings({
     setErr(null);
     try {
       const pts = Number(draft.max_points);
-      const res = await fetch("/api/criteria/review-rule", {
+      const res = await apiFetch("/api/criteria/review-rule", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -426,14 +428,10 @@ export default function Settings({
 
   return (
     <div className="settings-page">
-      <header className="settings-hero reveal" style={{ ["--reveal-delay" as string]: "0ms" }}>
-        <p className="eyebrow">Pipeline</p>
-        <h2>Settings</h2>
-        <p className="muted">
-          STT and scoring models are locked for this deploy. Criteria and cache options stay
-          editable.
-        </p>
-      </header>
+      <p className="muted settings-lead reveal" style={{ ["--reveal-delay" as string]: "0ms" }}>
+        Speech to text and the scoring model stay locked. The scorecard and script can be
+        changed here. People, agents, campaigns, and teams are on Directory.
+      </p>
       <div className="settings-stack reveal" style={{ ["--reveal-delay" as string]: "40ms" }}>
         <p className="settings-stack-label">Models</p>
 
@@ -572,6 +570,41 @@ export default function Settings({
             </div>
           </div>
         </section>
+
+        <section className={`card settings-accordion${openPanels.script ? " open" : ""}`}>
+          {panelHeader("script", "Approved script", "Checked in order", scriptText.trim() ? "Set" : "Empty")}
+          <div className="settings-accordion-panel" aria-hidden={!openPanels.script}>
+            <div className="settings-accordion-body">
+              <p className="muted">
+                One line is one step. The report checks that those lines were said in this order.
+                A call does not need to be scored again after you save the script.
+              </p>
+              <textarea
+                className="call-notes-input"
+                rows={6}
+                value={scriptText}
+                onChange={(e) => setScriptText(e.target.value)}
+              />
+              <button
+                type="button"
+                className="run"
+                onClick={async () => {
+                  setScriptMsg(null);
+                  const res = await apiFetch("/api/script", {
+                    method: "PUT",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ text: scriptText }),
+                  });
+                  setScriptMsg(res.ok ? "Script saved" : "Could not save the script");
+                }}
+              >
+                Save script
+              </button>
+              {scriptMsg ? <p className="settings-ok">{scriptMsg}</p> : null}
+            </div>
+          </div>
+        </section>
+
       </div>
 
       <div
@@ -586,30 +619,11 @@ export default function Settings({
           {panelHeader(
             "criteria",
             "Score parameters",
-            "Per category",
+            "One scorecard",
             `${categories.reduce((n, t) => n + t.parameters.length, 0)} params`
           )}
           <div className="settings-accordion-panel" aria-hidden={!openPanels.criteria}>
             <div className="settings-accordion-body">
-              <div className="criteria-tabs" role="tablist" aria-label="Call category">
-                {categories.map((t) => (
-                  <button
-                    key={t.category}
-                    type="button"
-                    role="tab"
-                    aria-selected={cat === t.category}
-                    className={cat === t.category ? "criteria-tab active" : "criteria-tab"}
-                    onClick={() => {
-                      setCat(t.category);
-                      cancelForm();
-                    }}
-                  >
-                    {t.label}
-                    <em>{t.parameters.length}</em>
-                  </button>
-                ))}
-              </div>
-
               <div className="criteria-toolbar">
                 <p className="muted">
                   {active?.parameters.length || 0} · max{" "}

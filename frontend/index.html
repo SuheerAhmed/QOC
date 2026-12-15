@@ -6,12 +6,21 @@
       name="viewport"
       content="width=device-width, initial-scale=1.0, viewport-fit=cover"
     />
-    <title>QACE — Bank Alfalah</title>
+    <title>QOC — Bank Alfalah</title>
+    <script>
+      (function () {
+        var path = location.pathname;
+        var href = path === "/qoc" || path.indexOf("/qoc/") === 0 ? "/qoc/" : "/";
+        var el = document.createElement("base");
+        el.href = href;
+        document.head.appendChild(el);
+      })();
+    </script>
     <meta name="theme-color" content="#d41f1c" />
-    <link rel="icon" href="/favicon.ico" sizes="any" />
-    <link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32" />
-    <link rel="icon" href="/brand/bank-alfalah-mark.svg" type="image/svg+xml" />
-    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" href="favicon.ico" sizes="any" />
+    <link rel="icon" href="favicon-32.png" type="image/png" sizes="32x32" />
+    <link rel="icon" href="brand/bank-alfalah-mark.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="apple-touch-icon.png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import csv
 import hashlib
-import io
 import json
 import os
 import re
@@ -24,11 +23,12 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.middleware.base import BaseHTTPMiddleware
 
 ROOT = Path(__file__).resolve().parents[1]
 FRONTEND_DIST = ROOT / "frontend" / "dist"
@@ -150,6 +150,62 @@ app.add_middleware(
 )
 
 
+class AccessGate(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        path = request.url.path
+        if request.method == "OPTIONS" or not path.startswith("/api"):
+            return await call_next(request)
+        if path in {"/api/health", "/api/access", "/api/access/login"}:
+            return await call_next(request)
+        from api.access import enabled, session_user
+
+        if not enabled():
+            return await call_next(request)
+        user = session_user(request.cookies.get("qoc_session"))
+        if not user:
+            return JSONResponse({"detail": "Sign in required"}, status_code=401)
+        request.state.user = user
+        if request.method == "POST" and path == "/api/access/logout":
+            return await call_next(request)
+        role = user.get("role") or "qa"
+        if role == "admin":
+            return await call_next(request)
+        if request.method == "DELETE" or path == "/api/runs/delete":
+            return JSONResponse({"detail": "An admin has to do that"}, status_code=403)
+        if request.method != "GET" and (
+            path.startswith("/api/criteria")
+            or path.startswith("/api/script")
+            or path.startswith("/api/access")
+            or path.startswith("/api/agents")
+            or path.startswith("/api/campaigns")
+            or path.startswith("/api/teams")
+        ):
+            return JSONResponse({"detail": "An admin has to do that"}, status_code=403)
+        if role == "supervisor" and request.method != "GET" and path in {
+            "/api/analyze",
+            "/api/analyze-batch",
+        }:
+            return JSONResponse({"detail": "A QA or admin uploads calls"}, status_code=403)
+        if role in {"qa", "supervisor"}:
+            return await call_next(request)
+        notes = request.method == "PUT" and path.startswith("/api/runs/") and path.endswith("/notes")
+        own_run = request.method == "GET" and path.startswith("/api/runs/") and path.count("/") == 3
+        own_audio = request.method == "GET" and path.startswith("/api/runs/") and path.endswith("/audio") and path.count("/") == 4
+        if notes or own_run or own_audio or (
+            request.method == "GET"
+            and (
+                path in {"/api/runs", "/api/options", "/api/search", "/api/agents"}
+                or path == "/api/dashboard"
+                or path.startswith("/api/dashboard/")
+            )
+        ):
+            return await call_next(request)
+        return JSONResponse({"detail": "That is not open for this role"}, status_code=403)
+
+
+app.add_middleware(AccessGate)
+
+
 class ReviewBody(BaseModel):
     decision: str = Field(..., description="confirm|reject|correct")
     reviewer: str | None = None
@@ -173,8 +229,13 @@ def _is_job_run_file(path: Path) -> bool:
 
 
 def _persist_job(job: dict[str, Any]) -> None:
+    from copy import deepcopy
+
+    from api.secretbox import seal_job
+
     path = _run_path(str(job["id"]))
-    path.write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding="utf-8")
+    stored = seal_job(deepcopy(job))
+    path.write_text(json.dumps(stored, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def _read_job_disk(job_id: str) -> dict[str, Any] | None:
@@ -182,7 +243,9 @@ def _read_job_disk(job_id: str) -> dict[str, Any] | None:
     if not path.is_file():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        from api.secretbox import open_job
+
+        data = open_job(json.loads(path.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict):
@@ -284,9 +347,147 @@ def _ai_highlights_from_reeval(reeval: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
-def _list_runs(*, statuses: set[str] | None = None) -> list[dict[str, Any]]:
+def _request_user(request: Request) -> dict[str, Any]:
+    user = getattr(request.state, "user", None)
+    return user if isinstance(user, dict) else {}
+
+
+def _call_signals(data: dict[str, Any]) -> dict[str, Any]:
+    from api.call_signals import read_signals
+
+    result = data.get("result") if isinstance(data.get("result"), dict) else {}
+    reeval = result.get("reevaluation") if isinstance(result.get("reevaluation"), dict) else {}
+    insights = reeval.get("insights") if isinstance(reeval.get("insights"), dict) else {}
+    return read_signals(str(result.get("dialogue") or ""), insights)
+
+
+_HIDE_TEXT_KEYS = {
+    "evidence",
+    "explanation",
+    "summary",
+    "coaching",
+    "script_note",
+    "issue",
+    "request",
+    "commitment",
+    "next_step",
+    "call_nature",
+    "exception_reason",
+}
+
+
+def _hide_shown_text(value: Any, key: str | None = None) -> Any:
+    from pii_redact import hide_sensitive
+
+    if isinstance(value, str):
+        if key in _HIDE_TEXT_KEYS or key == "dialogue":
+            return hide_sensitive(value)
+        return value
+    if isinstance(value, list):
+        if key == "key_points":
+            return [hide_sensitive(item) if isinstance(item, str) else item for item in value]
+        return [_hide_shown_text(item) for item in value]
+    if isinstance(value, dict):
+        return {name: _hide_shown_text(item, name) for name, item in value.items()}
+    return value
+
+
+def _upload_path(job: dict[str, Any]) -> Path | None:
+    name = Path(str(job.get("file") or "")).name
+    if not name:
+        return None
+    path = (UPLOAD_DIR / name).resolve()
+    if path.parent != UPLOAD_DIR.resolve() or not path.is_file():
+        return None
+    return path
+
+
+def _present_job(job: dict[str, Any]) -> dict[str, Any]:
+    """Add screen-only fields. The saved file stays unchanged."""
+    from copy import deepcopy
+
+    from api.metrics import call_handling_from_turns
+    from api.script_check import check_script
+    from llm_correct import parse_turns
+
+    shown = deepcopy(job)
+    result = shown.get("result")
+    if not isinstance(result, dict):
+        shown["has_audio"] = _upload_path(shown) is not None
+        return shown
+    dialogue = str(result.get("dialogue") or "")
+    reeval = result.get("reevaluation")
+    if isinstance(reeval, dict):
+        insights = reeval.get("insights") if isinstance(reeval.get("insights"), dict) else {}
+        merged = {**insights, **_call_signals(shown)}
+        try:
+            script = json.loads(SCRIPT_PATH.read_text(encoding="utf-8")) if SCRIPT_PATH.is_file() else {}
+        except (OSError, ValueError):
+            script = {}
+        script_text = str(script.get("text") or "") if isinstance(script, dict) else ""
+        checked = check_script(script_text, dialogue)
+        if checked["script_adherence"] != "not_set":
+            merged["script_adherence"] = checked["script_adherence"]
+            merged["script_steps"] = checked["script_steps"]
+        reeval["insights"] = merged
+    turns = parse_turns(dialogue) if dialogue else []
+    audio = _upload_path(shown)
+    handling = call_handling_from_turns(turns, audio_path=audio, uploaded_at=None)
+    if not handling.get("call_datetime"):
+        handling["call_datetime"] = shown.get("created_at")
+    timing = result.get("call_timing") if isinstance(result.get("call_timing"), dict) else {}
+    result["call_timing"] = {
+        **timing,
+        "hold_time_s": handling.get("hold_time_s"),
+        "silence_sec": handling.get("silent_break_total_s"),
+        "call_datetime": handling.get("call_datetime"),
+    }
+    result["dialogue"] = dialogue
+    shown["result"] = _hide_shown_text(result)
+    shown["has_audio"] = audio is not None
+    return shown
+
+
+def _clean_officer(value: Any) -> str | None:
+    text = str(value or "").strip()
+    if not text or text.lower() == "unknown":
+        return None
+    return text
+
+
+def _job_officers(job: dict[str, Any]) -> set[str]:
+    result = job.get("result") if isinstance(job.get("result"), dict) else {}
+    reeval = result.get("reevaluation") if isinstance(result.get("reevaluation"), dict) else {}
+    found: set[str] = set()
+    for value in (
+        job.get("officer_id"),
+        job.get("officer_name"),
+        reeval.get("officer_id"),
+        reeval.get("officer_name"),
+    ):
+        text = str(value or "").strip().lower()
+        if text and text != "unknown":
+            found.add(text)
+    return found
+
+
+def _job_visible(job: dict[str, Any], user: dict[str, Any] | None) -> bool:
+    if not user or user.get("role") != "agent":
+        return True
+    name = str(user.get("name") or "").strip().lower()
+    return bool(name) and name in _job_officers(job)
+
+
+def _agent_directory() -> dict[str, dict[str, str]]:
+    from api.agents import list_agents
+
+    return {row["name"].strip().lower(): row for row in list_agents() if row.get("name")}
+
+
+def _list_runs(*, statuses: set[str] | None = None, user: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Session summaries. Default statuses={done} for MIS; UI may pass terminal set."""
     want = statuses or {"done"}
+    directory = _agent_directory()
     items: list[dict[str, Any]] = []
     for path in RUNS_DIR.glob("*.json"):
         if not _is_job_run_file(path):
@@ -300,6 +501,11 @@ def _list_runs(*, statuses: set[str] | None = None) -> list[dict[str, Any]]:
         status = str(data.get("status") or "")
         if status not in want:
             continue
+        if not _job_visible(data, user):
+            continue
+        from api.secretbox import open_job
+
+        data = open_job(data)
         result = data.get("result") or {}
         reeval = result.get("reevaluation") or {}
         source_name = (
@@ -322,9 +528,35 @@ def _list_runs(*, statuses: set[str] | None = None) -> list[dict[str, Any]]:
                 "source_name": source_name,
                 "file": result.get("file") or data.get("file"),
                 "call_id": reeval.get("call_id") or data.get("call_id"),
-                "officer_id": reeval.get("officer_id") or data.get("officer_id"),
-                "officer_name": reeval.get("officer_name") or data.get("officer_name"),
+                "officer_id": _clean_officer(reeval.get("officer_id") or data.get("officer_id")),
+                "officer_name": _clean_officer(reeval.get("officer_name") or data.get("officer_name")),
+                "campaign": (
+                    directory.get(
+                        str(_clean_officer(reeval.get("officer_name") or data.get("officer_name") or data.get("officer_id")) or "").lower(),
+                        {},
+                    ).get("campaign")
+                    or ""
+                ),
+                "team": (
+                    directory.get(
+                        str(_clean_officer(reeval.get("officer_name") or data.get("officer_name") or data.get("officer_id")) or "").lower(),
+                        {},
+                    ).get("team")
+                    or ""
+                ),
                 "call_category": reeval.get("call_category") or data.get("call_category"),
+                "product": (reeval.get("insights") or {}).get("product") if isinstance(reeval.get("insights"), dict) else None,
+                "call_nature": (reeval.get("insights") or {}).get("call_nature") if isinstance(reeval.get("insights"), dict) else None,
+                "sentiment": (reeval.get("insights") or {}).get("sentiment") if isinstance(reeval.get("insights"), dict) else None,
+                "csat": (reeval.get("insights") or {}).get("csat") if isinstance(reeval.get("insights"), dict) else None,
+                "fcr": (reeval.get("insights") or {}).get("fcr") if isinstance(reeval.get("insights"), dict) else None,
+                "keywords": (reeval.get("insights") or {}).get("keywords") if isinstance(reeval.get("insights"), dict) else [],
+                "coaching": (reeval.get("insights") or {}).get("coaching") if isinstance(reeval.get("insights"), dict) else "",
+                "mood_drop": bool((reeval.get("insights") or {}).get("mood_drop")) if isinstance(reeval.get("insights"), dict) else False,
+                "mood_drop_at": (reeval.get("insights") or {}).get("mood_drop_at") if isinstance(reeval.get("insights"), dict) else "",
+                **_call_signals(data),
+                "script_adherence": (reeval.get("insights") or {}).get("script_adherence") if isinstance(reeval.get("insights"), dict) else None,
+                "notes": data.get("notes") or "",
                 "stt_engine": result.get("stt_engine") or data.get("stt_engine"),
                 "llm_model": result.get("llm_model") or data.get("llm_model"),
                 "turn_count": result.get("turn_count"),
@@ -547,8 +779,8 @@ def _session_summary_from_job(data: dict[str, Any]) -> dict[str, Any]:
         "source_name": source_name,
         "file": result.get("file") or data.get("file"),
         "call_id": reeval.get("call_id") or data.get("call_id"),
-        "officer_id": reeval.get("officer_id") or data.get("officer_id"),
-        "officer_name": reeval.get("officer_name") or data.get("officer_name"),
+        "officer_id": _clean_officer(reeval.get("officer_id") or data.get("officer_id")),
+        "officer_name": _clean_officer(reeval.get("officer_name") or data.get("officer_name")),
         "call_category": reeval.get("call_category") or data.get("call_category"),
         "stt_engine": result.get("stt_engine") or data.get("stt_engine"),
         "llm_model": result.get("llm_model") or data.get("llm_model"),
@@ -1114,7 +1346,7 @@ def _stt_cache_key(audio_path: Path, stt_engine: str, whisper_model: str) -> str
 
     digest = _audio_sha256(audio_path)
     settings = (
-        f"v4-resplit-energy|max_speech={getattr(tr, 'WHISPER_MAX_SPEECH_S', '')}"
+        f"v9-bleed-slice|max_speech={getattr(tr, 'WHISPER_MAX_SPEECH_S', '')}"
         f"|digit_gap={getattr(tr, 'DIGIT_MERGE_GAP_S', '')}"
         f"|beams={getattr(tr, 'BEAMS_DEFAULT', '')}"
         f"|cbeams={getattr(tr, 'CUSTOMER_BEAMS', '')}"
@@ -1178,7 +1410,7 @@ def _llm_cache_key(*, turns_fp: str, llm_model: str) -> str:
     # Local Ollama never masks; cloud follows PII_MASKING.
     pii_effective = "false" if backend == "ollama" else os.getenv("PII_MASKING", "true")
     settings = (
-        f"v14-ctx8-spoken-digit|backend={backend}"
+        f"v17-opening-grammar|backend={backend}"
         f"|chunk={os.getenv('LLM_CHUNK_TURNS', '6')}"
         f"|ctx={os.getenv('LLM_CONTEXT_TURNS', '4')}"
         f"|seed={os.getenv('LLM_SEED', '42')}"
@@ -1260,41 +1492,14 @@ def _require_complete_intake(
     qacc_scores: dict[str, Any],
     officer_name: str = "",
 ) -> None:
-    """Reject incomplete QACC intake (batch must not run on empty defaults)."""
+    """Category must be known. Original QACC scores stay optional."""
     from api.criteria import get_template
 
-    errors: list[str] = []
-    if not (call_id or "").strip():
-        errors.append(f"{label}: call_id is required")
-    if not (officer_id or "").strip() or (officer_id or "").strip().lower() == "unknown":
-        errors.append(f"{label}: officer_id is required")
-    if not (officer_name or "").strip():
-        errors.append(f"{label}: officer_name is required")
+    del call_id, officer_id, officer_name, qacc_overall, qacc_scores
     try:
-        template = get_template(call_category)
-    except KeyError:
-        errors.append(f"{label}: invalid call_category “{call_category}”")
-        raise HTTPException(400, "; ".join(errors))
-    if qacc_overall is None:
-        errors.append(f"{label}: qacc_overall is required (0–100)")
-    for p in template["parameters"]:
-        if p.get("allow_na"):
-            continue
-        pid = p["id"]
-        val = (qacc_scores or {}).get(pid)
-        score = val.get("score") if isinstance(val, dict) else val
-        if score is None or (isinstance(score, str) and not str(score).strip()):
-            errors.append(f"{label}: {pid} score is required")
-            continue
-        try:
-            num = float(score)
-        except (TypeError, ValueError):
-            errors.append(f"{label}: {pid} must be a number")
-            continue
-        if num < 0 or num > float(p["max_points"]):
-            errors.append(f"{label}: {pid} must be 0–{p['max_points']}")
-    if errors:
-        raise HTTPException(400, "; ".join(errors[:12]))
+        get_template(call_category)
+    except KeyError as exc:
+        raise HTTPException(400, f"{label}: invalid call_category “{call_category}”") from exc
 
 
 def _run_pipeline(
@@ -1594,6 +1799,15 @@ def _run_pipeline(
         }
 
         timing = _finalize_processing_fields(job_id)
+        dialogue = format_turns(fixed)
+        stt_stats = result.get("stats") if isinstance(result, dict) else {}
+        if not isinstance(stt_stats, dict):
+            stt_stats = {}
+        call_timing = {
+            "duration_sec": stt_stats.get("duration_sec"),
+            "speech_sec": stt_stats.get("speech_sec"),
+            "silence_pct": stt_stats.get("silence_pct"),
+        }
         print(
             f"[timing] {audio_path.name}: total={timing.get('processing_seconds')}s "
             f"stt={stage_timing.get('stt_s')}s llm={stage_timing.get('llm_s')}s "
@@ -1619,8 +1833,9 @@ def _run_pipeline(
                 "llm_cache": llm_flag,
                 "score_cache": score_flag,
                 "cache_keys": cache_keys,
-                "dialogue": format_turns(fixed),
+                "dialogue": dialogue,
                 "turn_count": len(fixed),
+                "call_timing": call_timing,
                 "reevaluation": reevaluation,
                 # Keep light CX summary text from AI if present
                 "bullets": [],
@@ -1708,6 +1923,224 @@ def health():
     except Exception as exc:
         ollama = {"configured": True, "error": str(exc)}
     return {"ok": True, "eval_active": active, "eval_queued": pending, "ollama": ollama}
+
+
+class LoginBody(BaseModel):
+    name: str
+    password: str
+
+
+class AccessUserBody(BaseModel):
+    name: str
+    password: str
+    role: str = "qa"
+
+
+class AccessUserUpdate(BaseModel):
+    name: str | None = None
+    role: str | None = None
+    password: str | None = None
+
+
+class NotesBody(BaseModel):
+    text: str = ""
+
+
+class ScriptBody(BaseModel):
+    text: str = ""
+
+
+class AgentsBody(BaseModel):
+    agents: list[dict[str, str]] = []
+
+
+class NamesBody(BaseModel):
+    names: list[str] = []
+
+
+SCRIPT_PATH = ROOT / "config" / "script.json"
+
+
+@app.get("/api/access")
+def access_state(request: Request):
+    from api.access import public_state
+
+    return public_state(request.cookies.get("qoc_session"))
+
+
+@app.post("/api/access/login")
+def access_login(body: LoginBody, response: Response):
+    from api.access import login, public_state
+
+    token = login(body.name, body.password)
+    if not token:
+        raise HTTPException(401, "Name or password is wrong")
+    response.set_cookie(
+        "qoc_session",
+        token,
+        httponly=True,
+        samesite="lax",
+        max_age=60 * 60 * 12,
+    )
+    return public_state(token)
+
+
+@app.post("/api/access/logout")
+def access_logout(request: Request, response: Response):
+    from api.access import logout
+
+    logout(request.cookies.get("qoc_session"))
+    response.delete_cookie("qoc_session")
+    return {"ok": True}
+
+
+@app.get("/api/access/users")
+def access_users(request: Request):
+    from api.access import session_user, users_admin, users_public
+
+    user = session_user(request.cookies.get("qoc_session"))
+    if user and user.get("role") == "admin":
+        return {"users": users_admin()}
+    return {"users": users_public()}
+
+
+@app.post("/api/access/users")
+def access_add_user(body: AccessUserBody, request: Request):
+    from api.access import add_user, enabled, session_user, users_admin
+
+    if enabled():
+        user = session_user(request.cookies.get("qoc_session"))
+        if not user or user.get("role") != "admin":
+            raise HTTPException(403, "An admin has to add people")
+    role = "admin" if not enabled() else body.role
+    try:
+        add_user(body.name, body.password, role)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"users": users_admin()}
+
+
+@app.patch("/api/access/users/{name}")
+def access_update_user(name: str, body: AccessUserUpdate):
+    from api.access import update_user, users_admin
+
+    try:
+        update_user(name, new_name=body.name, role=body.role, password=body.password)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"users": users_admin()}
+
+
+@app.delete("/api/access/users/{name}")
+def access_delete_user(name: str):
+    from api.access import delete_user, users_admin
+
+    try:
+        delete_user(name)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"users": users_admin()}
+
+
+@app.get("/api/script")
+def read_script():
+    if not SCRIPT_PATH.is_file():
+        return {"text": ""}
+    try:
+        data = json.loads(SCRIPT_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"text": ""}
+    return {"text": str((data or {}).get("text") or "") if isinstance(data, dict) else ""}
+
+
+@app.put("/api/script")
+def write_script(body: ScriptBody):
+    SCRIPT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    SCRIPT_PATH.write_text(
+        json.dumps({"text": body.text.strip()[:8000]}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return {"text": body.text.strip()[:8000]}
+
+
+@app.get("/api/agents")
+def get_agents():
+    from api.agents import list_agents, list_campaigns, list_teams
+
+    return {"agents": list_agents(), "campaigns": list_campaigns(), "teams": list_teams()}
+
+
+@app.put("/api/agents")
+def put_agents(body: AgentsBody):
+    from api.agents import list_campaigns, list_teams, save_agents
+
+    return {"agents": save_agents(list(body.agents)), "campaigns": list_campaigns(), "teams": list_teams()}
+
+
+@app.put("/api/campaigns")
+def put_campaigns(body: NamesBody):
+    from api.agents import save_names
+
+    return save_names("campaigns", list(body.names))
+
+
+@app.put("/api/teams")
+def put_teams(body: NamesBody):
+    from api.agents import save_names
+
+    return save_names("teams", list(body.names))
+
+
+@app.get("/api/search")
+def search_calls(request: Request, q: str = ""):
+    from api.secretbox import open_job
+
+    needle = q.strip().lower()
+    if len(needle) < 2:
+        return {"ids": []}
+    ids: list[str] = []
+    for path in RUNS_DIR.glob("*.json"):
+        if not _is_job_run_file(path):
+            continue
+        try:
+            data = open_job(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or not _job_visible(data, _request_user(request)):
+            continue
+        result = data.get("result") if isinstance(data.get("result"), dict) else {}
+        reeval = result.get("reevaluation") if isinstance(result.get("reevaluation"), dict) else {}
+        insights = reeval.get("insights") if isinstance(reeval.get("insights"), dict) else {}
+        keywords = insights.get("keywords") if isinstance(insights.get("keywords"), list) else []
+        blob = "\n".join(
+            [
+                str(data.get("source_name") or ""),
+                str(data.get("notes") or ""),
+                str(result.get("dialogue") or ""),
+                str(insights.get("coaching") or ""),
+                str(insights.get("call_nature") or ""),
+                str(insights.get("product") or ""),
+                " ".join(str(word) for word in keywords),
+            ]
+        ).lower()
+        if needle in blob:
+            ids.append(str(data.get("id") or path.stem))
+    return {"ids": ids}
+
+
+@app.put("/api/runs/{job_id}/notes")
+def save_notes(request: Request, job_id: str, body: NotesBody):
+    job = _load_job(job_id)
+    if job is None or not _job_visible(job, _request_user(request)):
+        raise HTTPException(404, "Run not found")
+    note = body.text.strip()[:2000]
+    with _jobs_lock:
+        current = _jobs.get(job_id) or job
+        current["notes"] = note
+        _jobs[job_id] = current
+        stored = dict(current)
+    _persist_job(stored)
+    return {"ok": True, "notes": note}
 
 
 @app.get("/api/options")
@@ -1858,8 +2291,16 @@ async def analyze(
     llm_model = (llm_model or os.getenv("LLM_MODEL") or LLM_OPTIONS[0]["id"]).strip()
     call_category = (call_category or "inbound").strip().lower()
     call_id = (call_id or "").strip() or Path(file.filename or "call").stem
-    officer_id = (officer_id or "").strip() or "unknown"
+    officer_id = (officer_id or "").strip()
     officer_name = (officer_name or "").strip()
+    if officer_id.lower() == "unknown":
+        officer_id = ""
+    if not officer_name and not officer_id:
+        raise HTTPException(400, "Enter the agent name")
+    if not officer_id:
+        officer_id = officer_name
+    if not officer_name:
+        officer_name = officer_id
     force = str(force_stt or "").strip().lower() in {"1", "true", "yes", "on"}
 
     overall: float | None = None
@@ -2005,6 +2446,14 @@ async def analyze_batch(
         call_id = str(meta.get("call_id") or ("" if has_manifest else Path(display).stem)).strip()
         officer = str(meta.get("officer_id") or default_officer).strip()
         officer_nm = str(meta.get("officer_name") or default_officer_name).strip()
+        if officer.lower() == "unknown":
+            officer = ""
+        if not officer and not officer_nm:
+            raise HTTPException(400, f"Enter the agent name for {display}")
+        if not officer:
+            officer = officer_nm
+        if not officer_nm:
+            officer_nm = officer
 
         overall = default_overall
         if meta.get("qacc_overall") is not None and str(meta.get("qacc_overall")).strip() != "":
@@ -2167,18 +2616,18 @@ def batch_status(batch_id: str):
 
 
 @app.get("/api/jobs/{job_id}")
-def job_status(job_id: str):
+def job_status(request: Request, job_id: str):
     job = _load_job(job_id)
-    if not job:
+    if not job or not _job_visible(job, _request_user(request)):
         raise HTTPException(404, "Job not found")
-    return JSONResponse(job)
+    return JSONResponse(_present_job(job))
 
 
 @app.get("/api/runs")
-def list_runs():
+def list_runs(request: Request):
     """Completed sessions (finished evaluations, failures, cancellations)."""
     return {
-        "runs": _list_runs(statuses={"done", "error", "cancelled"}),
+        "runs": _list_runs(statuses={"done", "error", "cancelled"}, user=_request_user(request)),
     }
 
 
@@ -2197,13 +2646,22 @@ def list_queue():
     }
 
 
-@app.get("/api/runs/{job_id}")
-def get_run(job_id: str):
+@app.get("/api/runs/{job_id}/audio")
+def run_audio(request: Request, job_id: str):
     job = _load_job(job_id)
-    if not job:
+    path = _upload_path(job) if job and _job_visible(job, _request_user(request)) else None
+    if path is None:
+        raise HTTPException(404, "Recording not found")
+    return FileResponse(path, filename=str(job.get("source_name") or path.name))
+
+
+@app.get("/api/runs/{job_id}")
+def get_run(request: Request, job_id: str):
+    job = _load_job(job_id)
+    if not job or not _job_visible(job, _request_user(request)):
         raise HTTPException(404, "Run not found")
     # Allow polling in-progress jobs from Sessions / Queue UI
-    return JSONResponse(job)
+    return JSONResponse(_present_job(job))
 
 
 @app.post("/api/runs/{job_id}/review")
@@ -2300,6 +2758,9 @@ def _safe_unlink(path: Path) -> bool:
 
 def _resolve_cache_keys(job: dict[str, Any]) -> dict[str, str | None]:
     """Resolve STT/LLM/score cache keys from stored keys or reconstructable fields."""
+    from api.secretbox import open_job
+
+    open_job(job)
     result = job.get("result") or {}
     keys = dict(job.get("cache_keys") or result.get("cache_keys") or {})
     if isinstance(job.get("audit"), dict):
@@ -2669,77 +3130,17 @@ def _fmt_duration(seconds: float | None) -> str | None:
     return f"{s}s"
 
 
-def _mis_fmt_when(value: Any) -> str:
-    """Readable UTC timestamp for MIS exports."""
-    dt = _parse_iso(value)
-    if not dt:
-        return "" if value in (None, "") else str(value)
-    return dt.astimezone(timezone.utc).strftime("%d %b %Y %H:%M UTC")
-
-
-def _mis_outcome_label(raw: Any) -> str:
-    text = str(raw or "").strip()
-    if not text:
-        return ""
-    known = {
-        "no_discrepancy": "No discrepancy",
-        "No discrepancy identified": "No discrepancy",
-        "discrepancy_score_impact": "Score impact",
-        "Discrepancy identified — score impact": "Score impact",
-        "discrepancy_no_score_impact": "No score impact",
-        "Discrepancy identified — no overall score impact": "No score impact",
-        "pending_review": "Pending review",
-        "Pending review": "Pending review",
-        "unable_to_evaluate": "Unable to evaluate",
-        "Unable to evaluate": "Unable to evaluate",
-        "evaluation_completed": "Evaluation completed",
-        "Evaluation completed": "Evaluation completed",
-    }
-    if text in known:
-        return known[text]
-    if "_" in text:
-        return text.replace("_", " ").strip().title()
-    return text
-
-
-def _mis_review_label(raw: Any) -> str:
-    text = str(raw or "").strip()
-    if not text:
-        return ""
-    known = {
-        "proposed": "Proposed",
-        "confirmed": "Confirmed",
-        "corrected": "Corrected",
-        "rejected": "Rejected",
-        "pending_review": "Pending review",
-        "unable_to_evaluate": "Unable to evaluate",
-    }
-    if text in known:
-        return known[text]
-    if "_" in text:
-        return text.replace("_", " ").strip().title()
-    return text.strip().title()
-
-
-def _mis_score(value: Any) -> Any:
-    if value is None or value == "":
-        return ""
-    try:
-        num = float(value)
-    except (TypeError, ValueError):
-        return value
-    if abs(num - round(num)) < 1e-9:
-        return int(round(num))
-    return round(num, 1)
-
-
-def _build_mis_payload() -> dict[str, Any]:
+def _build_mis_payload(user: dict[str, Any] | None = None) -> dict[str, Any]:
     """FR-12 MIS aggregates from persisted run JSON (no new scoring)."""
     from api.reevaluation import CLASSIFICATIONS
 
-    runs = _list_runs()
+    runs = _list_runs(user=user)
+    covered: set[str] = set()
     classifications: Counter[str] = Counter()
     categories: Counter[str] = Counter()
+    sentiments: Counter[str] = Counter()
+    csat_counts: Counter[str] = Counter()
+    fcr_counts: Counter[str] = Counter()
     param_disc: Counter[str] = Counter()
     job_status: Counter[str] = Counter()
     pending = 0
@@ -2758,24 +3159,31 @@ def _build_mis_payload() -> dict[str, Any]:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or not _job_visible(data, user):
             continue
 
         status = str(data.get("status") or "unknown")
         job_status[status] += 1
         if status != "done":
             continue
+        covered.update(_job_officers(data))
 
         reeval = (data.get("result") or {}).get("reevaluation") or {}
         cls = reeval.get("classification") or "unknown"
         classifications[cls] += 1
-        cat_label = str(
-            reeval.get("call_category_label")
-            or reeval.get("call_category")
-            or data.get("call_category")
-            or "Other"
-        )
-        categories[cat_label] += 1
+        insights = reeval.get("insights") if isinstance(reeval.get("insights"), dict) else {}
+        product = str(insights.get("product") or "").strip()
+        if product and product.lower() not in {"unclear", "other"}:
+            categories[product[:1].upper() + product[1:]] += 1
+        sentiment = str(((reeval.get("insights") or {}).get("sentiment") or "")).strip().lower()
+        if sentiment in {"pleasant", "neutral", "unpleasant"}:
+            sentiments[sentiment] += 1
+        csat = str(insights.get("csat") or "").strip().lower()
+        if csat in {"high", "neutral", "low", "unclear"}:
+            csat_counts["not clear" if csat == "unclear" else csat] += 1
+        fcr = str(insights.get("fcr") or "").strip().lower()
+        if fcr in {"yes", "no"}:
+            fcr_counts["Yes" if fcr == "yes" else "No"] += 1
         discs = reeval.get("discrepancies") or []
         if discs:
             with_disc += 1
@@ -2831,8 +3239,8 @@ def _build_mis_payload() -> dict[str, Any]:
             "id": run_id,
             "call_id": call_id,
             "source_name": source_name,
-            "officer_id": reeval.get("officer_id") or data.get("officer_id"),
-            "officer_name": reeval.get("officer_name") or data.get("officer_name"),
+            "officer_id": _clean_officer(reeval.get("officer_id") or data.get("officer_id")),
+            "officer_name": _clean_officer(reeval.get("officer_name") or data.get("officer_name")),
             "call_category": reeval.get("call_category") or data.get("call_category"),
             "qacc_overall": qacc,
             "ai_overall": ai,
@@ -2925,279 +3333,61 @@ def _build_mis_payload() -> dict[str, Any]:
         "category_breakdown": [
             {"label": k, "count": v} for k, v in categories.most_common()
         ],
+        "sentiment_breakdown": [
+            {"label": k[:1].upper() + k[1:], "count": v} for k, v in sentiments.most_common()
+        ],
+        "csat_breakdown": [
+            {
+                "label": "Not clear" if k == "not clear" else k[:1].upper() + k[1:],
+                "count": v,
+            }
+            for k, v in csat_counts.most_common()
+        ],
+        "fcr_breakdown": [
+            {"label": k, "count": v} for k, v in fcr_counts.most_common()
+        ],
         "parameter_discrepancies": [
             {"label": k, "count": v} for k, v in param_disc.most_common(12)
         ],
         "score_pairs": score_pairs,
         "detail_rows": detail_rows,
         "recent": runs,
+        "agent_coverage": _agent_coverage(covered, user),
     }
 
 
+def _agent_coverage(covered: set[str], user: dict[str, Any] | None) -> dict[str, Any] | None:
+    if user and user.get("role") == "agent":
+        return None
+    from api.agents import list_agents
+
+    roster = list_agents()
+    missing = [
+        agent
+        for agent in roster
+        if agent["name"].strip().lower() not in covered
+        and agent["id"].strip().lower() not in covered
+    ]
+    return {"listed": len(roster), "missing": missing}
+
+
 @app.get("/api/dashboard")
-def dashboard():
+def dashboard(request: Request):
     """FR-12 / success measures MIS for secondary evaluation."""
-    payload = _build_mis_payload()
-    # Keep response lean for UI; full rows available via MIS export.
+    payload = _build_mis_payload(_request_user(request))
     return {
         "totals": payload["totals"],
         "tat": payload["tat"],
         "status_mix": payload["status_mix"],
         "classification_breakdown": payload["classification_breakdown"],
         "category_breakdown": payload["category_breakdown"],
+        "sentiment_breakdown": payload["sentiment_breakdown"],
+        "csat_breakdown": payload["csat_breakdown"],
+        "fcr_breakdown": payload["fcr_breakdown"],
         "parameter_discrepancies": payload["parameter_discrepancies"],
         "score_pairs": payload["score_pairs"][:100],
         "recent": payload["recent"],
-    }
-
-
-@app.get("/api/dashboard/mis-export")
-def mis_export(format: str = Query("xlsx", pattern="^(csv|xlsx)$")):
-    """FR-12 MIS export — presentable summary + call-level original vs AI deltas."""
-    payload = _build_mis_payload()
-    now = datetime.now(timezone.utc)
-    stamp = now.strftime("%Y%m%d-%H%M")
-    generated_label = now.strftime("%d %b %Y %H:%M UTC")
-    totals = payload["totals"]
-    tat = payload["tat"]
-    rows = payload["detail_rows"]
-
-    detail_headers = [
-        "Call ID",
-        "Recording",
-        "Officer",
-        "Category",
-        "QACC score",
-        "AI score",
-        "Delta (AI − QACC)",
-        "Proposed score",
-        "Confirmed score",
-        "Outcome",
-        "Review status",
-        "Discrepancies",
-        "TAT",
-        "Within SLA",
-        "Started",
-        "Updated",
-        "Run ID",
-    ]
-    sla_secs = float(tat["sla_minutes"]) * 60.0
-
-    def detail_values(r: dict[str, Any]) -> list[Any]:
-        tat_s = r.get("tat_seconds")
-        within = ""
-        if tat_s is not None:
-            within = "Yes" if float(tat_s) <= sla_secs else "No"
-        return [
-            r.get("call_id") or "",
-            r.get("source_name") or "",
-            r.get("officer_name") or r.get("officer_id") or "",
-            str(r.get("call_category") or "").replace("_", " ").strip().title(),
-            _mis_score(r.get("qacc_overall")),
-            _mis_score(r.get("ai_overall")),
-            _mis_score(r.get("delta")),
-            _mis_score(r.get("proposed_revised_score")),
-            _mis_score(r.get("confirmed_score")),
-            _mis_outcome_label(r.get("classification_label") or r.get("classification")),
-            _mis_review_label(r.get("review_status")),
-            r.get("discrepancy_count") if r.get("discrepancy_count") is not None else "",
-            r.get("tat_label") or "",
-            within,
-            _mis_fmt_when(r.get("created_at")),
-            _mis_fmt_when(r.get("updated_at")),
-            r.get("id") or "",
-        ]
-
-    summary_pairs = [
-        ("Export generated", generated_label),
-        ("Calls received (completed)", totals["received"]),
-        ("Successfully evaluated", totals["evaluated"]),
-        ("Unable to evaluate", totals["unable_to_evaluate"]),
-        ("With discrepancies", totals["with_discrepancies"]),
-        ("Discrepancy rate %", totals["discrepancy_rate_pct"]),
-        ("Pending review", totals["pending_review"]),
-        ("Proposed adjustments", totals["proposed_adjustments"]),
-        ("Confirmed adjustments", totals["confirmed_adjustments"]),
-        ("SLA target (minutes)", tat["sla_minutes"]),
-        ("TAT sample count", tat["sample_count"]),
-        ("Avg TAT", tat["avg_label"] or ""),
-        ("Median TAT", tat["median_label"] or ""),
-        ("P90 TAT", tat["p90_label"] or ""),
-        ("Within SLA count", tat["within_sla_count"]),
-        ("Within SLA %", tat["within_sla_pct"]),
-    ]
-
-    if format == "csv":
-        # Flat rectangular table only — mixed summary+detail column counts break CSV viewers.
-        buf = io.StringIO()
-        writer = csv.writer(buf)
-        writer.writerow(detail_headers)
-        for r in rows:
-            writer.writerow(detail_values(r))
-        data = buf.getvalue().encode("utf-8-sig")
-        return Response(
-            content=data,
-            media_type="text/csv; charset=utf-8",
-            headers={
-                "Content-Disposition": f'attachment; filename="qace-mis-{stamp}.csv"'
-            },
-        )
-
-    from openpyxl import Workbook
-    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-    from openpyxl.utils import get_column_letter
-
-    wb = Workbook()
-    header_font = Font(name="Calibri", bold=True, size=11, color="FFFFFF")
-    body_font = Font(name="Calibri", size=10)
-    title_font = Font(name="Calibri", bold=True, size=14, color="003366")
-    subtitle_font = Font(name="Calibri", size=10, color="555555")
-    note_font = Font(name="Calibri", size=9, italic=True, color="666666")
-    header_fill = PatternFill("solid", fgColor="003366")
-    thin = Border(
-        left=Side(style="thin", color="D0D7DE"),
-        right=Side(style="thin", color="D0D7DE"),
-        top=Side(style="thin", color="D0D7DE"),
-        bottom=Side(style="thin", color="D0D7DE"),
-    )
-
-    def style_header_row(ws, row_idx: int = 1) -> None:
-        for cell in ws[row_idx]:
-            cell.font = header_font
-            cell.fill = header_fill
-            cell.alignment = Alignment(vertical="center", wrap_text=True, horizontal="left")
-
-    def autosize(ws, min_width: int = 10, max_width: int = 36) -> None:
-        for col_cells in ws.columns:
-            letter = get_column_letter(col_cells[0].column)
-            widest = 0
-            for cell in col_cells:
-                val = "" if cell.value is None else str(cell.value)
-                widest = max(widest, min(max_width, len(val) + 2))
-            ws.column_dimensions[letter].width = max(min_width, widest)
-
-    ws_sum = wb.active
-    ws_sum.title = "Summary"
-    ws_sum["A1"] = "QACE MIS export"
-    ws_sum["A1"].font = title_font
-    ws_sum.merge_cells("A1:B1")
-    ws_sum["A2"] = "Bank Alfalah · Secondary re-evaluation"
-    ws_sum["A2"].font = subtitle_font
-    ws_sum.merge_cells("A2:B2")
-    ws_sum.append([])
-    ws_sum.append(["Metric", "Value"])
-    style_header_row(ws_sum, 4)
-    for metric, value in summary_pairs:
-        ws_sum.append([metric, value])
-    first_data = 5
-    last_data = 4 + len(summary_pairs)
-    for row in ws_sum.iter_rows(min_row=first_data, max_row=last_data, max_col=2):
-        row[0].font = body_font
-        row[0].alignment = Alignment(vertical="center", horizontal="left")
-        row[0].border = thin
-        row[1].font = body_font
-        row[1].alignment = Alignment(vertical="center", horizontal="right")
-        row[1].border = thin
-    note_row = last_data + 2
-    ws_sum.cell(
-        note_row,
-        1,
-        "Note: TAT covers intake start through last update (includes QACE review wait). "
-        "Open the Call detail sheet for per-call scores.",
-    ).font = note_font
-    ws_sum.merge_cells(start_row=note_row, start_column=1, end_row=note_row, end_column=2)
-    ws_sum.column_dimensions["A"].width = 34
-    ws_sum.column_dimensions["B"].width = 28
-    ws_sum.row_dimensions[1].height = 22
-    ws_sum.row_dimensions[4].height = 20
-
-    ws_calls = wb.create_sheet("Call detail")
-    ws_calls.append(detail_headers)
-    style_header_row(ws_calls)
-    ws_calls.row_dimensions[1].height = 22
-    ws_calls.freeze_panes = "A2"
-    for r in rows:
-        ws_calls.append(detail_values(r))
-    score_cols = {5, 6, 7, 8, 9, 12}  # 1-based: scores + discrepancies
-    for row in ws_calls.iter_rows(min_row=2, max_col=len(detail_headers)):
-        for cell in row:
-            cell.font = body_font
-            cell.border = thin
-            if cell.column in score_cols:
-                cell.alignment = Alignment(vertical="center", horizontal="right")
-            else:
-                cell.alignment = Alignment(vertical="center", horizontal="left")
-    if rows:
-        last = 1 + len(rows)
-        ws_calls.auto_filter.ref = f"A1:{get_column_letter(len(detail_headers))}{last}"
-    else:
-        ws_calls.auto_filter.ref = f"A1:{get_column_letter(len(detail_headers))}1"
-    autosize(ws_calls, min_width=10, max_width=34)
-    ws_calls.column_dimensions["J"].width = 20
-    ws_calls.column_dimensions["K"].width = 16
-
-    ws_out = wb.create_sheet("Outcomes")
-    ws_out.append(["Outcome", "Count", "%"])
-    style_header_row(ws_out)
-    for item in payload["classification_breakdown"]:
-        ws_out.append([_mis_outcome_label(item["label"]), item["count"], item["pct"]])
-    for row in ws_out.iter_rows(min_row=2, max_col=3):
-        for i, cell in enumerate(row):
-            cell.font = body_font
-            cell.border = thin
-            cell.alignment = Alignment(
-                vertical="center",
-                horizontal="left" if i == 0 else "right",
-            )
-    autosize(ws_out, min_width=12, max_width=28)
-
-    ws_jobs = wb.create_sheet("Job status")
-    ws_jobs.append(["Job status", "Count", "%"])
-    style_header_row(ws_jobs)
-    for item in payload["status_mix"]:
-        ws_jobs.append([item["label"], item["count"], item["pct"]])
-    for row in ws_jobs.iter_rows(min_row=2, max_col=3):
-        for i, cell in enumerate(row):
-            cell.font = body_font
-            cell.border = thin
-            cell.alignment = Alignment(
-                vertical="center",
-                horizontal="left" if i == 0 else "right",
-            )
-    autosize(ws_jobs, min_width=12, max_width=28)
-
-    bio = io.BytesIO()
-    wb.save(bio)
-    return Response(
-        content=bio.getvalue(),
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={
-            "Content-Disposition": f'attachment; filename="qace-mis-{stamp}.xlsx"'
-        },
-    )
-
-
-@app.get("/api/runs/{job_id}/export")
-def export_run(job_id: str):
-    """FR-10 payload for sharing with QACC."""
-    job = _load_job(job_id)
-    if not job or job.get("status") != "done":
-        raise HTTPException(404, "Run not found")
-    reeval = (job.get("result") or {}).get("reevaluation") or {}
-    return {
-        "call_reference": reeval.get("call_id") or job.get("call_id"),
-        "officer_identifier": reeval.get("officer_id") or job.get("officer_id"),
-        "call_category": reeval.get("call_category"),
-        "original_qacc_score": (reeval.get("qacc") or {}).get("overall"),
-        "ai_generated_score": (reeval.get("ai") or {}).get("overall"),
-        "proposed_revised_score": reeval.get("proposed_revised_score"),
-        "confirmed_score": reeval.get("confirmed_score"),
-        "provisional": reeval.get("provisional", True),
-        "review_status": reeval.get("review_status"),
-        "classification": reeval.get("classification"),
-        "discrepancies": reeval.get("discrepancies") or [],
-        "criteria_version": reeval.get("criteria_version"),
-        "processed_at": job.get("updated_at") or job.get("created_at"),
+        "agent_coverage": payload.get("agent_coverage"),
     }
 
 
@@ -3225,7 +3415,7 @@ def _serve_frontend_file(full_path: str) -> FileResponse:
             raise HTTPException(404, "Not found") from exc
         if candidate.is_file():
             return FileResponse(candidate)
-    return FileResponse(index)
+    return FileResponse(index, headers={"Cache-Control": "no-store"})
 
 
 # Production UI: `npm run build` → frontend/dist, served by the same uvicorn process.

@@ -20,7 +20,6 @@ import {
 /** Token-aligned hex palette (matches index.css :root; SVG needs resolved colors). */
 const AXIS = "#8590a6"; // --axis / --ink-400
 const GRID = "#eceef2"; // --grid / --ink-100
-const QACC = "#b0b7c6"; // --ink-300
 const AI = "#283044"; // --ink-800
 const BAR = "#d41f1c"; // --brand-600
 export const DONUT = [
@@ -91,16 +90,6 @@ export function DualScoreChart({
         />
         <Legend wrapperStyle={{ color: AXIS, fontSize: 12 }} iconType="circle" />
         <Bar
-          dataKey="qacc"
-          name="QACC"
-          fill={QACC}
-          radius={[4, 4, 0, 0]}
-          maxBarSize={18}
-          isAnimationActive={motion}
-          animationDuration={650}
-          animationBegin={40}
-        />
-        <Bar
           dataKey="ai"
           name="AI"
           fill={AI}
@@ -169,30 +158,32 @@ export function MetricBarChart({
 export function MetricDonut({
   data,
 }: {
-  data: { name: string; value: number }[];
+  data: { name: string; value: number; color?: string }[];
 }) {
   const { ready, motion } = useChartReady();
-  const total = data.reduce((s, d) => s + d.value, 0) || 1;
+  const slices = data.filter((d) => d.value > 0);
+  const total = slices.reduce((s, d) => s + d.value, 0) || 1;
   if (!ready) return <div style={{ height: 200 }} />;
+  if (!slices.length) return <div className="empty-panel">No scores yet.</div>;
 
   return (
     <ResponsiveContainer width="100%" height={200}>
       <PieChart>
         <Pie
-          data={data}
+          data={slices}
           dataKey="value"
           nameKey="name"
           innerRadius={54}
           outerRadius={76}
-          paddingAngle={2}
+          paddingAngle={slices.length > 1 ? 2 : 0}
           stroke="#fff"
           strokeWidth={2}
           isAnimationActive={motion}
           animationDuration={700}
           animationBegin={40}
         >
-          {data.map((_, i) => (
-            <Cell key={i} fill={DONUT[i % DONUT.length]} />
+          {slices.map((slice, i) => (
+            <Cell key={slice.name} fill={slice.color || DONUT[i % DONUT.length]} />
           ))}
         </Pie>
         <Tooltip
@@ -207,7 +198,7 @@ export function MetricDonut({
   );
 }
 
-/** Original QACC (x) vs AI (y); parity line y = x. */
+/** AI score against a parity line. */
 export function ScoreScatterChart({
   data,
 }: {
@@ -223,13 +214,13 @@ export function ScoreScatterChart({
         <XAxis
           type="number"
           dataKey="qacc"
-          name="QACC"
+          name="Score"
           domain={[0, 100]}
           tick={{ fill: AXIS, fontSize: 11 }}
           axisLine={false}
           tickLine={false}
           label={{
-            value: "QACC",
+            value: "Score",
             position: "insideBottom",
             offset: -2,
             fill: AXIS,
@@ -276,7 +267,7 @@ export function ScoreScatterChart({
               <div style={{ ...tooltipStyle, padding: "8px 10px" }}>
                 <div style={{ fontWeight: 650, marginBottom: 4 }}>{row.label}</div>
                 <div>
-                  QACC {row.qacc} · AI {row.ai}
+                  Score {row.qacc} · AI {row.ai}
                 </div>
                 <div>
                   Δ {row.delta != null && row.delta > 0 ? "+" : ""}

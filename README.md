@@ -4,9 +4,9 @@ Local pipeline for Bank Alfalah-style call QA:
 
 1. **STT** — Whisper large-v3 (faster-whisper CT2 in `models/whisper-large-v3`)
 2. **LLM** — Qwen3.8 27B IQ4_XS via **bundled Ollama** (`ollama\`, tag `qwen3.8:27b-iq4xs`)
-3. **Score** — QACE parameter re-evaluation + MIS dashboard
+3. **Score** — post-call AI scorecard and dashboard
 
-Primary workflow is the **React UI** (upload on Analyze). CLI `input/` is unused.
+Primary workflow is the **React UI** (upload on Evaluate, then sign in). CLI `input/` is unused. People, agents, campaigns, and teams are on Directory.
 
 ### Layout
 
@@ -21,6 +21,7 @@ QOC/
   uploads/             ← UI audio
   runs/                ← completed sessions
   stt_cache/ llm_cache/ score_cache/
+  config/              ← criteria, agent directory, transcript key
   .env                 ← local settings (gitignored; see .env.example)
   start-qoc-stack.ps1  ← start bundled Ollama + verify model
 ```
@@ -37,7 +38,7 @@ QOC/
 
 ## Production deploy (copy folder → run)
 
-Copy `QOC` **without** `.venv` (include `ollama\`, `models\`, `frontend\dist`, `.env`).
+Copy `QOC` **without** `.venv` (include `ollama\`, `models\`, `frontend\dist`, `.env`). Keep the existing `config\data.key` on that machine. Replacing it makes sealed transcripts unreadable.
 
 ```powershell
 cd C:\path\to\QOC
@@ -98,7 +99,7 @@ GPU_MODEL_POLICY=swap
 
 Details: [`ollama/README.md`](ollama/README.md), [`models/README.md`](models/README.md).
 
-**PII:** masking runs for cloud LLMs only. Local Ollama sends dialogue unmasked.
+**PII:** the report hides card numbers and other sensitive numbers. The saved transcript stays readable by the local model. Cloud backends still mask before the request. Transcripts are sealed on disk with `config\data.key`.
 
 ## Settings
 

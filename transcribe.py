@@ -544,6 +544,7 @@ class WhisperTranscriber:
         *,
         max_speech_s: float,
         time_offset: float = 0.0,
+        word_timestamps: bool = False,
     ) -> list[dict]:
         """Run Whisper+VAD on a mono buffer; shift timestamps by time_offset."""
         is_customer = speaker == SPEAKER_RIGHT
@@ -557,7 +558,7 @@ class WhisperTranscriber:
             temperature=0.0,
             condition_on_previous_text=False,
             initial_prompt=prompt,
-            word_timestamps=False,
+            word_timestamps=word_timestamps,
             without_timestamps=False,
             vad_filter=True,
             vad_parameters={
@@ -576,6 +577,20 @@ class WhisperTranscriber:
             item = self._segment_dict(seg, speaker)
             if is_junk_segment(item, prompt=self.initial_prompt):
                 continue
+            words = []
+            for word in getattr(seg, "words", None) or []:
+                token = (getattr(word, "word", "") or "").strip()
+                if not token:
+                    continue
+                words.append(
+                    {
+                        "start": round(float(word.start) + time_offset, 2),
+                        "end": round(float(word.end) + time_offset, 2),
+                        "text": token,
+                    }
+                )
+            if words:
+                item["words"] = words
             if time_offset:
                 item["start"] = round(float(item["start"]) + time_offset, 2)
                 item["end"] = round(float(item["end"]) + time_offset, 2)
@@ -667,6 +682,50 @@ class WhisperTranscriber:
             out.sort(key=lambda s: (float(s["start"]), float(s["end"])))
         return out
 
+    def _recover_skipped_spans(
+        self, audio: np.ndarray, segments: list[dict], speaker: str
+    ) -> list[dict]:
+        """Decode channel-energy bursts that Whisper's own VAD left out.
+
+        On these stereo calls the customer channel is quieter. Energy still
+        shows the turns, but the default VAD kept only a couple of them and the
+        rest were missing from the transcript.
+        """
+        missed: list[tuple[float, float]] = []
+        for start, end in channel_speech_spans(audio, SR):
+            dur = end - start
+            if dur < 0.35:
+                continue
+            covered = 0.0
+            for seg in segments:
+                overlap = min(end, float(seg["end"])) - max(start, float(seg["start"]))
+                if overlap > 0:
+                    covered += overlap
+            if covered < dur * 0.5:
+                missed.append((start, end))
+        if not missed:
+            return segments
+        extra: list[dict] = []
+        for start, end in missed:
+            i0 = max(0, int(start * SR))
+            i1 = min(len(audio), int(end * SR))
+            if i1 - i0 < int(0.3 * SR):
+                continue
+            extra.extend(
+                self._decode_channel(
+                    audio[i0:i1],
+                    speaker,
+                    max_speech_s=max(3.0, end - start + 0.5),
+                    time_offset=start,
+                )
+            )
+        if not extra:
+            return segments
+        tqdm.write(f"[stt] {speaker}: recovered {len(extra)} turn(s) the first pass skipped")
+        merged = segments + extra
+        merged.sort(key=lambda s: (float(s["start"]), float(s["end"])))
+        return merged
+
     def transcribe_audio(self, audio: np.ndarray, speaker: str) -> list[dict]:
         """Decode one complete channel with native original-timeline timestamps.
 
@@ -679,6 +738,7 @@ class WhisperTranscriber:
         segments = self._decode_channel(
             audio, speaker, max_speech_s=float(WHISPER_MAX_SPEECH_S)
         )
+        segments = self._recover_skipped_spans(audio, segments, speaker)
         before = len(segments)
         segments = self._resplit_overlong_segments(audio, segments, speaker)
         if is_customer and WHISPER_RETRY_ALTERNATIVES > 0:
@@ -871,10 +931,38 @@ def scrub_asr_text(text: str) -> str:
     return text.strip(" ،,")
 
 
+_OPENING_GOODBYE_RE = re.compile(
+    r"^(?:شکریہ[،,]?\s*)?(?:اللہ|خدا)\s*حافظ[.۔!؟?\s]*$",
+)
+
+
+def is_opening_goodbye_hallucination(seg: dict) -> bool:
+    """Drop a goodbye heard on the opening music, not the real close at the end.
+
+    Whisper writes اللہ حافظ over the first seconds when the other hearing is
+    music or the segment is mostly non-speech. A goodbye later in the call stays.
+    """
+    try:
+        start = float(seg.get("start", 9999))
+    except (TypeError, ValueError):
+        return False
+    if start > 15:
+        return False
+    text = re.sub(r"\s+", " ", (seg.get("text") or "").strip())
+    if not _OPENING_GOODBYE_RE.match(text):
+        return False
+    if float(seg.get("no_speech_prob") or 0) > WHISPER_HIGH_NO_SPEECH:
+        return True
+    alts = " ".join(str(alt) for alt in (seg.get("asr_alternatives") or []))
+    return bool(_HALLUCINATION_RE.search(alts))
+
+
 def is_junk_segment(seg: dict, prompt: str | None = None) -> bool:
     """Drop micro-bleed spurts and common Whisper hallucination scraps."""
     text = (seg.get("text") or "").strip()
     if not text:
+        return True
+    if is_opening_goodbye_hallucination(seg):
         return True
     dur = float(seg["end"]) - float(seg["start"])
     n = _word_count(text)
@@ -1264,10 +1352,7 @@ def clean_segments(
     for t in turns:
         t["text"] = scrub_asr_text(t.get("text") or "")
     turns = [t for t in turns if (t.get("text") or "").strip()]
-    # Stereo clock lag: put Agent ask before overlapping short Customer answer
-    from llm_correct import order_turns_for_display
-
-    turns = order_turns_for_display(turns)
+    turns.sort(key=lambda t: (float(t["start"]), float(t["end"]), t["speaker"]))
     return kept, turns
 
 
@@ -1386,6 +1471,171 @@ def process_file_moss(path: Path, asr, keywords: list[str]) -> dict:
     return result
 
 
+def _other_speaker_covers(
+    segments: list[dict], speaker: str, start: float, end: float, fraction: float = 0.9
+) -> bool:
+    """True when a different speaker occupies nearly this whole slice."""
+    dur = end - start
+    if dur <= 0.05:
+        return False
+    overlap = 0.0
+    for other in segments:
+        if (other.get("speaker") or "") == speaker:
+            continue
+        lo = max(start, float(other["start"]))
+        hi = min(end, float(other["end"]))
+        if hi > lo:
+            overlap = max(overlap, hi - lo)
+    return overlap >= dur * fraction
+
+
+def _short_bleed_slice(
+    text: str, start: float, end: float, speaker: str, segments: list[dict]
+) -> bool:
+    """A one- or two-word slice the other person is talking through.
+
+    Re-decoding that window repeats a channel-bleed word. The other person's
+    own turn already holds the speech, so the slice is dropped on any call.
+    """
+    if (end - start) > 2.4 or _word_count(text) > 2:
+        return False
+    return _other_speaker_covers(segments, speaker, start, end)
+
+
+def _decode_slice(asr, chunk: np.ndarray, speaker: str, w0: float, w1: float) -> list[dict]:
+    """Transcribe one channel slice. Times stay inside [w0, w1]."""
+    if hasattr(asr, "_decode_span"):
+        span = asr._decode_span(chunk, speaker)
+        text = scrub_asr_text((span or {}).get("text") or "")
+        if not text:
+            return []
+        return [
+            {
+                "start": w0,
+                "end": w1,
+                "text": text,
+                "avg_logprob": (span or {}).get("avg_logprob"),
+                "no_speech_prob": (span or {}).get("no_speech_prob"),
+                "compression_ratio": (span or {}).get("compression_ratio"),
+            }
+        ]
+    if not hasattr(asr, "_decode_channel"):
+        return []
+    decoded = asr._decode_channel(
+        chunk,
+        speaker,
+        max_speech_s=max(3.0, w1 - w0),
+        time_offset=w0,
+        word_timestamps=False,
+    )
+    pieces: list[dict] = []
+    for item in decoded:
+        text = scrub_asr_text(item.get("text") or "")
+        if not text:
+            continue
+        st = min(max(float(item["start"]), w0), w1 - 0.05)
+        en = max(min(float(item["end"]), w1), st + 0.05)
+        pieces.append(
+            {
+                "start": st,
+                "end": en,
+                "text": text,
+                "avg_logprob": item.get("avg_logprob"),
+                "no_speech_prob": item.get("no_speech_prob"),
+                "compression_ratio": item.get("compression_ratio"),
+            }
+        )
+    return pieces
+
+
+def split_crossed_segments(
+    segments: list[dict],
+    chans: dict[str, np.ndarray],
+    asr,
+) -> list[dict]:
+    """Cut a long segment where the other person starts, and decode each slice.
+
+    Word times on these blocks collapse onto the start, so the whole sentence
+    kept a 10–15s end and the reply sorted after it. Each slice is transcribed
+    on its own. An empty tail drops the false end instead of covering the reply.
+    """
+    if not (hasattr(asr, "_decode_span") or hasattr(asr, "_decode_channel")) or len(segments) < 2:
+        return segments
+    out: list[dict] = []
+    split_count = 0
+    for seg in segments:
+        start = float(seg["start"])
+        end = float(seg["end"])
+        speaker = seg.get("speaker") or ""
+        audio = chans.get(speaker)
+        if audio is None or end - start < 3.0:
+            out.append(seg)
+            continue
+        cuts = sorted(
+            {
+                round(float(other["start"]), 2)
+                for other in segments
+                if other.get("speaker") != speaker
+                and start + 0.2 < float(other["start"]) < end - 0.35
+            }
+        )
+        if not cuts:
+            out.append(seg)
+            continue
+        bounds = [start, *cuts, end]
+        pieces: list[dict] = []
+        dropped_bleed = 0
+        for index in range(len(bounds) - 1):
+            w0, w1 = bounds[index], bounds[index + 1]
+            if w1 - w0 < 0.35:
+                continue
+            i0 = max(0, int(w0 * SR))
+            i1 = min(len(audio), int(w1 * SR))
+            if i1 - i0 < int(0.3 * SR):
+                continue
+            # A continuation starts just after the other person, so that reply
+            # sorts between this speaker's earlier words and the rest.
+            piece_start = w0 if index == 0 else round(w0 + 0.02, 2)
+            if w1 - piece_start < 0.3:
+                continue
+            for decoded in _decode_slice(asr, audio[i0:i1], speaker, piece_start, w1):
+                text = decoded["text"]
+                st = round(float(decoded["start"]), 2)
+                en = round(max(float(decoded["end"]), st + 0.05), 2)
+                item = {
+                    **{k: v for k, v in seg.items() if k != "words"},
+                    "start": st,
+                    "end": en,
+                    "text": text,
+                    "cross_split": True,
+                }
+                for key in ("avg_logprob", "no_speech_prob", "compression_ratio"):
+                    if decoded.get(key) is not None:
+                        item[key] = decoded[key]
+                if is_junk_segment(item):
+                    continue
+                if _short_bleed_slice(text, st, en, speaker, segments):
+                    dropped_bleed += 1
+                    continue
+                pieces.append(item)
+        if not pieces:
+            if dropped_bleed:
+                split_count += 1
+                continue
+            out.append(seg)
+            continue
+        shortened = len(pieces) >= 2 or float(pieces[0]["end"]) < end - 0.35 or float(pieces[0]["start"]) > start + 0.2
+        if shortened:
+            out.extend(pieces)
+            split_count += 1
+        else:
+            out.append(seg)
+    if split_count:
+        tqdm.write(f"[stt] split {split_count} turn(s) where the other person started")
+        out.sort(key=lambda s: (float(s["start"]), float(s["end"]), s["speaker"]))
+    return out
+
+
 def process_file(
     path: Path,
     asr,
@@ -1413,6 +1663,7 @@ def process_file(
     for speaker, mono in chans.items():
         raw_segments.extend(transcribe_channel(mono, speaker, asr, top_db))
     raw_segments.sort(key=lambda s: (s["start"], s["end"], s["speaker"]))
+    raw_segments = split_crossed_segments(raw_segments, chans, asr)
     kept, turns = clean_segments(raw_segments)
 
     # channel talk-time can overlap; clamp so silence_pct stays in [0, 100]

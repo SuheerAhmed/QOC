@@ -7,6 +7,8 @@ env/
 # Env (keep .env.example)
 .env
 .env.local
+config/data.key
+config/access.json
 
 # Pipeline I/O (UI uses uploads/; caches are local)
 input/**

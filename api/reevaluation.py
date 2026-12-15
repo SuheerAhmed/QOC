@@ -28,7 +28,7 @@ CLASSIFICATIONS = {
 CONFIDENCE_REVIEW_THRESHOLD = 0.55
 # Bump when scoring prompt / rubrics change so score cache invalidates.
 # Bump when scoring prompt / PII-on-cloud behavior changes.
-SCORING_PROMPT_VERSION = "v8-hold-na-closing"
+SCORING_PROMPT_VERSION = "v9-kyc-split"
 # Groq completion cap (~900) cannot fit a full 9-param evidence JSON in one shot.
 _GROQ_PARAM_CHUNK = 3
 _GROQ_MAX_OUT = 900
@@ -111,8 +111,23 @@ def reevaluate_call(
     discrepant = [c for c in comparisons if c["discrepancy"]]
     proposed = _proposed_revised_score(comparisons, template)
     score_impact = abs((proposed if proposed is not None else original_overall) - (original_overall or 0)) >= 0.5
+    # RFP: the AI score is the evaluation. A missing QACC baseline is not a discrepancy.
+    no_baseline = all(
+        (qacc_norm.get(p["id"]) or {}).get("missing")
+        for p in template["parameters"]
+        if not p.get("allow_na")
+    )
 
-    if needs_review:
+    if no_baseline:
+        for cmp in comparisons:
+            cmp["discrepancy"] = False
+            cmp["agreement"] = True
+        discrepant = []
+        proposed = ai_overall
+        score_impact = False
+        original_overall = None
+        classification = "pending_review" if needs_review else "evaluation_completed"
+    elif needs_review:
         classification = "pending_review"
     elif not discrepant:
         classification = "no_discrepancy"
@@ -154,6 +169,7 @@ def reevaluate_call(
         "provisional": True,
         "score_cache": score_cache,
         "score_cache_key": score_cache_key,
+        "insights": extract_call_insights(corrector, dialogue, force=force_score),
     }
 
 
@@ -214,9 +230,211 @@ def validate_intake(
         get_template(call_category)
     except KeyError:
         errors.append("Applicable scoring criteria are unavailable")
-    if qacc_overall is None and not qacc_scores:
-        errors.append("Original QACC score is missing")
     return errors
+
+
+INSIGHTS_PROMPT_VERSION = "v3-crux-mood"
+_SENTIMENTS = {"pleasant", "neutral", "unpleasant"}
+_YES_NO = {"yes", "no", "unclear"}
+
+
+def _empty_insights() -> dict[str, Any]:
+    return {
+        "key_points": [],
+        "sentiment": "neutral",
+        "keywords": [],
+        "call_nature": "",
+        "product": "",
+        "coaching": "",
+        "csat": "unclear",
+        "fcr": "unclear",
+        "repeat_caller": "unclear",
+        "script_adherence": "",
+        "script_note": "",
+        "issue": "",
+        "request": "",
+        "commitment": "",
+        "next_step": "",
+        "sentiment_path": [],
+        "mood_drop": False,
+        "mood_drop_at": "",
+    }
+
+
+_MOOD_RANK = {"pleasant": 2, "neutral": 1, "unpleasant": 0}
+_CLOCK_RE = re.compile(r"^\d{1,2}:\d{2}(?:\.\d+)?$")
+
+
+def _clip_field(value: Any, limit: int = 300) -> str:
+    return str(value or "").strip()[:limit]
+
+
+def _sentiment_path(value: Any) -> list[dict[str, str]]:
+    if not isinstance(value, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        sentiment = str(item.get("sentiment") or "").strip().lower()
+        at = str(item.get("at") or "").strip()
+        if sentiment not in _SENTIMENTS or not _CLOCK_RE.fullmatch(at):
+            continue
+        out.append({"at": at, "sentiment": sentiment})
+        if len(out) >= 6:
+            break
+    return out
+
+
+def _mood_drop_at(path: list[dict[str, str]]) -> str:
+    previous: int | None = None
+    for item in path:
+        rank = _MOOD_RANK[item["sentiment"]]
+        if previous is not None and rank < previous:
+            return item["at"]
+        previous = rank
+    return ""
+
+
+def _as_str_list(value: Any, limit: int) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    out: list[str] = []
+    for item in value:
+        text = str(item or "").strip()
+        if text and text not in out:
+            out.append(text)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _script_text() -> str:
+    path = Path(__file__).resolve().parents[1] / "config" / "script.json"
+    if not path.is_file():
+        return ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return str(data.get("text") or "").strip()
+
+
+def extract_call_insights(
+    corrector: TranscriptCorrector,
+    dialogue: str,
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Post-call RFP notes: crux, sentiment, keywords, coaching. Never fails the score."""
+    empty = _empty_insights()
+    text = (dialogue or "").strip()
+    if not text:
+        return empty
+    script = _script_text()
+    raw_key = f"{INSIGHTS_PROMPT_VERSION}|{corrector.model}|{script}|{text}"
+    key = "insights-" + hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:24]
+    path = SCORE_CACHE_DIR / f"{key}.json"
+    if not force and path.is_file():
+        try:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and cached.get("schema") == "qoc_insights_v1":
+                return {k: cached.get(k, empty[k]) for k in empty}
+        except (OSError, ValueError):
+            pass
+
+    system = (
+        "You review a Pakistani bank contact-centre call. The transcript is Urdu. "
+        "Respond in English. Return ONLY JSON with this shape:\n"
+        "{\n"
+        '  "issue": "the customer problem, or empty",\n'
+        '  "request": "what the customer asked for, or empty",\n'
+        '  "commitment": "what the agent promised, or empty",\n'
+        '  "next_step": "the next step agreed on the call, or empty",\n'
+        '  "key_points": ["customer issue", "customer request", "agent commitment", "next step"],\n'
+        '  "sentiment": "pleasant|neutral|unpleasant",\n'
+        '  "sentiment_path": [{"at": "mm:ss", "sentiment": "pleasant|neutral|unpleasant"}],\n'
+        '  "keywords": ["short phrases actually supported by the call"],\n'
+        '  "call_nature": "one short label for why the customer called",\n'
+        '  "product": "debit card|credit card|loan|account|other|unclear",\n'
+        '  "coaching": "one or two sentences on what the agent did well and what to improve",\n'
+        '  "csat": "high|neutral|low|unclear",\n'
+        '  "fcr": "yes|no|unclear",\n'
+        '  "repeat_caller": "yes|no|unclear",\n'
+        '  "script_adherence": "followed|partial|missed|not_set",\n'
+        '  "script_note": "one sentence on the approved script, or empty"\n'
+        "}\n"
+        "Use unclear or omit a point when the call does not support it. Do not invent card numbers.\n"
+        "sentiment_path is in time order and has at most 6 points. Include the opening mood and the closing mood when the transcript supports them. Use mm:ss from the transcript headers. Leave the path empty when the mood is not supported.\n"
+        "script_adherence is not_set when no approved script is provided. Otherwise judge only that script."
+    )
+    if script:
+        system += f"\n\nApproved script:\n{script[:4000]}"
+    try:
+        raw = _chat_score_raw(
+            corrector,
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": text[:12000]},
+            ],
+            groq=_is_groq_corrector(corrector),
+        )
+    except Exception as exc:
+        print(f"[warn] call insights failed: {exc}")
+        return empty
+    parsed = _parse_json_obj(raw or "") or {}
+    sentiment = str(parsed.get("sentiment") or "").strip().lower()
+    if sentiment not in _SENTIMENTS:
+        sentiment = "neutral"
+    csat = str(parsed.get("csat") or "").strip().lower()
+    if csat not in {"high", "neutral", "low", "unclear"}:
+        csat = "unclear"
+    fcr = str(parsed.get("fcr") or "").strip().lower()
+    repeat = str(parsed.get("repeat_caller") or "").strip().lower()
+    issue = _clip_field(parsed.get("issue"))
+    request = _clip_field(parsed.get("request"))
+    commitment = _clip_field(parsed.get("commitment"))
+    next_step = _clip_field(parsed.get("next_step"))
+    mood_path = _sentiment_path(parsed.get("sentiment_path"))
+    dropped_at = _mood_drop_at(mood_path)
+    points = _as_str_list(parsed.get("key_points"), 6)
+    if not points:
+        points = [item for item in (issue, request, commitment, next_step) if item]
+    insights = {
+        "key_points": points,
+        "issue": issue,
+        "request": request,
+        "commitment": commitment,
+        "next_step": next_step,
+        "sentiment": sentiment,
+        "sentiment_path": mood_path,
+        "mood_drop": bool(dropped_at),
+        "mood_drop_at": dropped_at,
+        "keywords": _as_str_list(parsed.get("keywords"), 8),
+        "call_nature": str(parsed.get("call_nature") or "").strip()[:120],
+        "product": str(parsed.get("product") or "").strip()[:80],
+        "coaching": str(parsed.get("coaching") or "").strip()[:500],
+        "csat": csat,
+        "fcr": fcr if fcr in _YES_NO else "unclear",
+        "repeat_caller": repeat if repeat in _YES_NO else "unclear",
+        "script_adherence": (
+            str(parsed.get("script_adherence") or "").strip().lower()
+            if str(parsed.get("script_adherence") or "").strip().lower()
+            in {"followed", "partial", "missed", "not_set"}
+            else ("not_set" if not script else "partial")
+        ),
+        "script_note": str(parsed.get("script_note") or "").strip()[:400],
+    }
+    try:
+        path.write_text(
+            json.dumps({"schema": "qoc_insights_v1", **insights}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+    return insights
 
 
 # --- LLM scoring -------------------------------------------------------------
@@ -259,6 +477,79 @@ def _save_score_cache(key: str, payload: dict[str, Any], *, model: str) -> None:
 def _is_groq_corrector(corrector: TranscriptCorrector) -> bool:
     base = (getattr(corrector, "api_base", None) or "").lower()
     return "groq.com" in base
+
+
+_TURN_HEAD_RE = re.compile(
+    r"^(Agent|Customer) \[(\d+):(\d+(?:\.\d+)?)"
+)
+_MONTH_NAME_RE = (
+    r"جنوری|فروری|مارچ|اپریل|مئی|جون|جولائی|اگست|ستمبر|اکتوبر|نومبر|نویمبر|دسمبر|"
+    r"january|february|march|april|may|june|july|august|september|october|november|december"
+)
+_CALENDAR_DATE_RE = re.compile(
+    rf"(?<!\d)(\d{{1,2}})\s+(?:{_MONTH_NAME_RE})\s+((?:19|20)\d{{2}})",
+    re.IGNORECASE,
+)
+_SPOKEN_DIGIT_RE = re.compile(
+    r"(?:صفر|ایک|دو|تین|چار|پانچ|چھ|سات|آٹھ|نو|"
+    r"zero|one|two|three|four|five|six|seven|eight|nine|"
+    r"زیرو|ون|ٹو|تھری|فور|فائیو|سکس|سیون|ایٹ|نائن)",
+    re.IGNORECASE,
+)
+
+
+def _dialogue_turns(dialogue: str) -> list[tuple[str, float, str]]:
+    turns: list[tuple[str, float, str]] = []
+    for block in (dialogue or "").split("\n\n"):
+        lines = [line for line in block.splitlines() if line.strip()]
+        if not lines:
+            continue
+        match = _TURN_HEAD_RE.match(lines[0].strip())
+        if not match:
+            continue
+        start = int(match.group(2)) * 60 + float(match.group(3))
+        turns.append((match.group(1), start, " ".join(lines[1:])))
+    return turns
+
+
+def _digit_tokens(text: str) -> int:
+    return len(re.findall(r"\d", text or "")) + len(_SPOKEN_DIGIT_RE.findall(text or ""))
+
+
+def _verification_facts(dialogue: str) -> str:
+    """Neutral facts so a split number or a calendar date is not missed.
+
+    These are observations about any transcript. They do not assign a score.
+    """
+    turns = _dialogue_turns(dialogue)
+    customer = [(start, text) for speaker, start, text in turns if speaker == "Customer"]
+    longest = 0
+    for index, (start, _) in enumerate(customer):
+        total = 0
+        for later, text in customer[index:]:
+            if later - start > 40:
+                break
+            total += _digit_tokens(text)
+        longest = max(longest, total)
+    facts: list[str] = []
+    if longest >= 12:
+        facts.append(
+            "Customer turns include a long number spoken in pieces "
+            f"({longest} digit-sized tokens within 40 seconds). "
+            "Do not treat that number as missing because it is split across turns."
+        )
+    if any(
+        speaker == "Customer" and _CALENDAR_DATE_RE.search(text)
+        for speaker, _, text in turns
+    ):
+        facts.append(
+            "A customer turn states a calendar date as a day, a month name, and a year. "
+            "Treat that as a date of birth when it follows an agent question, "
+            "even if that question does not spell the words date of birth."
+        )
+    if not facts:
+        return ""
+    return "Transcript facts (derived, not a score):\n- " + "\n- ".join(facts) + "\n\n"
 
 
 def _param_lines(params: list[dict[str, Any]]) -> list[str]:
@@ -343,10 +634,16 @@ ASR / evidence limits (critical — do not punish transcript noise as agent fail
   That is an evidence limit, NOT proof the agent failed KYC, listening, empathy, or process.
 - Score Agent behavior from clear Agent speech and dialogue structure (questions asked,
   process steps stated, courtesy phrases), not from whether Customer ASR is coherent.
-- verification_kyc: compliant if the agent clearly asks for / confirms required identity
-  fields (e.g. CNIC, name, DOB, account). Do NOT mark non_compliant only because the
-  customer's spoken digits/name are unintelligible ASR. Use uncertain if you cannot tell
-  whether the agent attempted verification.
+- verification_kyc: compliant when the agent asks for identity details and the customer
+  supplies them. The ask is often garbled, so the words CNIC, card, account, or date of
+  birth may not be spelled correctly. Judge from the exchange, not from those spellings.
+  A long number split across consecutive customer turns is one identifier. A day, a
+  month name, and a year on a customer turn is a date. When both appear after the agent
+  asks, do not say there is no evidence of a CNIC or date of birth, and do not relabel
+  the number as a different field. Use partial only when a required identity field was
+  neither asked nor supplied. Do not describe an agent line as acknowledging a name
+  unless that line contains the name. Thanks or goodbye is not name acknowledgement.
+  Use uncertain only when you cannot tell whether the agent attempted verification.
 - For non_compliant / partial on any parameter, evidence must quote clear Agent speech
   (or a clear harmful action). Do not cite incoherent Customer ASR as the sole reason.
 - Prefer uncertain (low confidence) over zeroing a parameter when the transcript is too
@@ -405,7 +702,9 @@ def _score_param_chunk(
     user = (
         "Approved parameters (score ONLY these):\n"
         + "\n".join(_param_lines(params))
-        + "\n\nTranscript:\n"
+        + "\n\n"
+        + _verification_facts(dialogue)
+        + "Transcript:\n"
         + dialogue
     )
     messages = [

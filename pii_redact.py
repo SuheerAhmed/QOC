@@ -287,3 +287,25 @@ class Redactor:
 
     def stats(self) -> dict[str, int]:
         return dict(self._counts)
+
+
+_DISPLAY_LABEL = {
+    "CARD": "[card]",
+    "CNIC": "[id]",
+    "PHONE": "[phone]",
+    "NUM": "[number]",
+    "EMAIL": "[email]",
+    "IBAN": "[account]",
+    "NAME": "[name]",
+}
+
+
+def hide_sensitive(text: str) -> str:
+    """Replace card numbers and other sensitive values with a short label.
+
+    The saved transcript is unchanged. This is only for text a person is about to see.
+    """
+    if not text or text.startswith("enc1:"):
+        return text
+    masked = Redactor(mask_names=False).mask(text)
+    return _TOKEN_RE.sub(lambda m: _DISPLAY_LABEL.get(m.group(1), "[hidden]"), masked)

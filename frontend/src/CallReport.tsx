@@ -1,7 +1,9 @@
-import { useState, type ReactNode } from "react";
-import { formatWhen, labelFor } from "./format";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { labelFor } from "./format";
+import { apiFetch, withBase } from "./publicPath";
 import type {
   AiHighlightItem,
+  CallInsights,
   Comparison,
   JobResult,
   Option,
@@ -12,20 +14,72 @@ import type {
 const LATIN_OR_MARKER =
   /(\[[^\]]*\]|[A-Za-z][A-Za-z0-9._%+\-/@:]*(?:\s+[A-Za-z][A-Za-z0-9._%+\-/@:]*)*)/g;
 
-function DialogueText({ text }: { text: string }) {
+const TURN_AT = /\[(\d+):(\d+(?:\.\d+)?)/;
+
+function clockToSec(value: string): number | null {
+  const match = /^(\d{1,2}):(\d{2}(?:\.\d+)?)/.exec(value.trim());
+  if (!match) return null;
+  return Number(match[1]) * 60 + Number(match[2]);
+}
+
+function DialogueText({
+  text,
+  focusSec,
+  focusTick,
+}: {
+  text: string;
+  focusSec: number | null;
+  focusTick: number;
+}) {
   const lines = text.split("\n");
+  const lineRefs = useRef<(HTMLSpanElement | null)[]>([]);
+  const starts = lines.map((line) => {
+    const match = TURN_AT.exec(line);
+    return match ? Number(match[1]) * 60 + Number(match[2]) : null;
+  });
+  let focusIndex = -1;
+  if (focusSec != null) {
+    let best = Infinity;
+    starts.forEach((start, index) => {
+      if (start == null) return;
+      const dist = Math.abs(start - focusSec);
+      if (dist < best) {
+        best = dist;
+        focusIndex = index;
+      }
+    });
+  }
+  useEffect(() => {
+    if (focusIndex >= 0) {
+      lineRefs.current[focusIndex]?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [focusIndex, focusSec, focusTick, text]);
   return (
     <pre className="dialogue">
       {lines.map((line, li) => {
         const parts = line.split(LATIN_OR_MARKER);
         const hasArabic = /[\u0600-\u06FF]/.test(line);
+        const focused = li === focusIndex;
         return (
-          <span key={li} className={hasArabic ? "dialogue-rtl-line" : undefined} dir={hasArabic ? "rtl" : undefined}>
+          <span
+            key={li}
+            ref={(node) => {
+              lineRefs.current[li] = node;
+            }}
+            className={focused ? "dialogue-line dialogue-focus" : hasArabic ? "dialogue-line" : undefined}
+          >
             {parts.map((part, i) => {
               if (!part) return null;
               if (/[A-Za-z]/.test(part) || (part.startsWith("[") && part.endsWith("]"))) {
                 return (
                   <bdi key={i} className="dialogue-ltr" dir="ltr">
+                    {part}
+                  </bdi>
+                );
+              }
+              if (/[\u0600-\u06FF]/.test(part)) {
+                return (
+                  <bdi key={i} className="dialogue-rtl" dir="rtl">
                     {part}
                   </bdi>
                 );
@@ -46,7 +100,8 @@ type Props = {
   llmOptions: Option[];
   displayName: string;
   jobId: string;
-  onReviewed: (job: unknown) => void;
+  notes?: string;
+  onNotes: (notes: string) => void;
 };
 
 function highlightsFromComparisons(comparisons: Comparison[]) {
@@ -138,142 +193,34 @@ function classTone(cls?: string): "default" | "good" | "warn" | "bad" {
   return "default";
 }
 
-type CloudRequest = {
-  at?: string;
-  backend?: string;
-  model?: string;
-  purpose?: string;
-  pii_masking?: boolean;
-  messages?: { role: string; content: string }[];
-};
-
-type CloudPayloads = {
-  logged: boolean;
-  pii_masking?: { enabled?: boolean; masked?: Record<string, number> } | null;
-  requests: CloudRequest[];
-};
-
-const TOKEN_SPLIT = /(\[\[[A-Z]+_\d+\]\])/g;
-
-function Highlighted({ text }: { text: string }) {
-  return (
-    <>
-      {text.split(TOKEN_SPLIT).map((part, i) =>
-        /^\[\[[A-Z]+_\d+\]\]$/.test(part) ? (
-          <mark key={i} className="pii-token">
-            {part}
-          </mark>
-        ) : (
-          part
-        )
-      )}
-    </>
-  );
-}
-
-function CloudPayloadsCard({ jobId }: { jobId: string }) {
-  const [open, setOpen] = useState(false);
-  const [data, setData] = useState<CloudPayloads | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
-
-  async function load() {
-    setBusy(true);
-    setErr(null);
-    try {
-      const res = await fetch(`/api/runs/${jobId}/cloud-payloads`);
-      const body = await res.json();
-      if (!res.ok) throw new Error(body.detail || "Could not load payloads");
-      setData(body);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "Could not load payloads");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  const masked = data?.pii_masking?.masked || {};
-  const maskedTotal = Object.values(masked).reduce((a, b) => a + b, 0);
-
-  return (
-    <section className={`card wide-card settings-accordion${open ? " open" : ""}`}>
-      <button
-        type="button"
-        className="settings-accordion-trigger"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <span className="settings-accordion-titles">
-          <strong>LLM requests</strong>
-          <em>Advanced · debug payloads</em>
-        </span>
-        <span className="settings-accordion-meta">
-          <span className="settings-accordion-pill">Debug</span>
-          <span className="settings-accordion-toggle" aria-hidden>
-            {open ? "Hide" : "Show"}
-          </span>
-        </span>
-      </button>
-      <div className="settings-accordion-panel" aria-hidden={!open}>
-        <div className="settings-accordion-body">
-          {!data ? (
-            <button type="button" className="btn-secondary" disabled={busy} onClick={load}>
-              {busy ? "Loading…" : "Show payloads"}
-            </button>
-          ) : !data.logged ? (
-            <p className="empty">None logged for this run.</p>
-          ) : (
-            <>
-              <div className="chip-row">
-                <span className={`chip chip-${data.pii_masking?.enabled ? "good" : "bad"}`}>
-                  Masking {data.pii_masking?.enabled ? "on" : "off"}
-                </span>
-                <span className="chip">{data.requests.length} request(s)</span>
-                <span className="chip">{maskedTotal} value(s) masked</span>
-                {Object.entries(masked).map(([k, v]) => (
-                  <span key={k} className="chip">
-                    {k} × {v}
-                  </span>
-                ))}
-              </div>
-              {data.requests.map((req, i) => {
-                const user = (req.messages || []).filter((m) => m.role !== "system");
-                const system = (req.messages || []).find((m) => m.role === "system");
-                return (
-                  <details key={i} className="payload-item">
-                    <summary>
-                      <strong>
-                        #{i + 1} {req.purpose}
-                      </strong>{" "}
-                      <span className="muted">
-                        · {req.model} · {req.at ? new Date(req.at).toLocaleTimeString() : ""}
-                      </span>
-                    </summary>
-                    {user.map((m, j) => (
-                      <pre key={j} className="dialogue">
-                        <Highlighted text={m.content} />
-                      </pre>
-                    ))}
-                    {system ? (
-                      <details className="payload-system">
-                        <summary className="muted">System prompt</summary>
-                        <pre className="dialogue">{system.content}</pre>
-                      </details>
-                    ) : null}
-                  </details>
-                );
-              })}
-            </>
-          )}
-          {err ? <p className="error">{err}</p> : null}
-        </div>
-      </div>
-    </section>
-  );
-}
-
 function Score({ value }: { value?: number | null }) {
   return <strong className="mono">{value == null ? "—" : value}</strong>;
+}
+
+function cruxRows(insights?: CallInsights): [string, string][] {
+  if (!insights) return [];
+  const named: [string, string][] = (
+    [
+      ["Issue", insights.issue],
+      ["Asked for", insights.request],
+      ["Promised", insights.commitment],
+      ["Next step", insights.next_step],
+    ] as [string, string | undefined][]
+  ).filter((row): row is [string, string] => Boolean(row[1] && row[1].trim()));
+  if (named.length) return named;
+  const labels = ["Issue", "Asked for", "Promised", "Next step"];
+  return (insights.key_points || [])
+    .slice(0, 4)
+    .map((point, index) => [labels[index] || "Point", point] as [string, string])
+    .filter((row) => row[1].trim());
+}
+
+function formatClock(sec?: number | null): string {
+  if (sec == null || Number.isNaN(Number(sec))) return "—";
+  const n = Math.max(0, Math.round(Number(sec)));
+  const m = Math.floor(n / 60);
+  const s = n % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
 }
 
 export default function CallReport({
@@ -282,7 +229,8 @@ export default function CallReport({
   llmOptions,
   displayName,
   jobId,
-  onReviewed,
+  notes,
+  onNotes,
 }: Props) {
   const r: Reevaluation = result.reevaluation || {};
   const comparisons: Comparison[] = r.comparisons || [];
@@ -290,58 +238,28 @@ export default function CallReport({
   const { positive, negative } = highlightsFromComparisons(comparisons);
   const hasHighlights = positive.length > 0 || negative.length > 0;
   const leadSummary = (r.ai?.summary || "").trim();
-  const canReview =
-    r.provisional !== false &&
-    r.classification !== "unable_to_evaluate" &&
-    r.review_status !== "confirmed" &&
-    r.review_status !== "rejected" &&
-    r.review_status !== "corrected";
-
-  const [reviewer, setReviewer] = useState("qace_reviewer");
-  const [reason, setReason] = useState("");
-  const [corrected, setCorrected] = useState(
-    String(r.proposed_revised_score ?? r.qacc?.overall ?? "")
-  );
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
   const [compareOpen, setCompareOpen] = useState(false);
+  const [insightsOpen, setInsightsOpen] = useState(true);
+  const [noteDraft, setNoteDraft] = useState(notes || "");
+  const [noteMsg, setNoteMsg] = useState<string | null>(null);
+  const [focus, setFocus] = useState<{ sec: number; tick: number } | null>(null);
+  useEffect(() => {
+    setNoteDraft(notes || "");
+    setNoteMsg(null);
+  }, [jobId, notes]);
+  const moments = comparisons.filter((item) => {
+    const outcome = (item.ai_outcome || "").toLowerCase();
+    const stamp =
+      item.timestamp || (item.evidence || item.explanation || "").match(/\d{1,2}:\d{2}/)?.[0];
+    return Boolean(stamp) && outcome !== "compliant" && outcome !== "not_applicable";
+  });
+  const insights = r.insights;
+  const timing = result.call_timing;
+  const sentiment = (insights?.sentiment || "").toLowerCase();
+  const sentimentTone =
+    sentiment === "pleasant" ? "good" : sentiment === "unpleasant" ? "bad" : "default";
 
-  async function submit(decision: "confirm" | "reject" | "correct") {
-    setBusy(true);
-    setErr(null);
-    try {
-      const body: Record<string, unknown> = {
-        decision,
-        reviewer: reviewer.trim() || "qace_reviewer",
-        reason: reason.trim(),
-      };
-      if (decision === "correct") {
-        const n = Number(corrected);
-        if (Number.isNaN(n)) throw new Error("Enter a numeric corrected score");
-        body.corrected_score = n;
-      }
-      const res = await fetch(`/api/runs/${jobId}/review`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Review failed");
-      onReviewed(data);
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : "Review failed");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  const metaBits = [
-    r.provisional === false ? "Final" : "Provisional",
-    r.criteria_version ? `Criteria ${r.criteria_version}` : null,
-    discs.length
-      ? `${discs.length} gap${discs.length === 1 ? "" : "s"}`
-      : "No gaps",
-  ].filter(Boolean);
+  const metaBits = [r.provisional === false ? "Final" : "Provisional"];
 
   return (
     <div className="report-stack">
@@ -353,9 +271,7 @@ export default function CallReport({
           <div className="report-hero-copy">
             <h2>{displayName}</h2>
             <p className="muted">
-              {r.call_id || "—"} · {r.officer_name || r.officer_id || "—"}
-              {r.officer_name && r.officer_id ? ` (${r.officer_id})` : ""} ·{" "}
-              {r.call_category_label || r.call_category || "—"} · {result.turn_count ?? "—"} turns
+              {displayName.replace(/\.(mp3|wav|m4a)$/i, "")} · {result.turn_count ?? "—"} turns
             </p>
             <div className="report-hero-status">
               <Chip tone={classTone(r.classification)}>
@@ -365,11 +281,6 @@ export default function CallReport({
             </div>
           </div>
           <div className="score-tiles">
-            <div className="score-tile">
-              <span>QACC</span>
-              <Score value={r.qacc?.overall} />
-              <em>/ 100</em>
-            </div>
             <div className="score-tile">
               <span>AI</span>
               <Score value={r.ai?.overall} />
@@ -424,10 +335,251 @@ export default function CallReport({
               </strong>
             </div>
           ) : null}
+          {timing?.duration_sec != null ? (
+            <div>
+              <span>Call length</span>
+              <strong>{formatClock(timing.duration_sec)}</strong>
+            </div>
+          ) : null}
+          {timing?.speech_sec != null ? (
+            <div>
+              <span>Talk</span>
+              <strong>{formatClock(timing.speech_sec)}</strong>
+            </div>
+          ) : null}
+          {timing?.silence_pct != null || timing?.silence_sec != null ? (
+            <div>
+              <span>Silence</span>
+              <strong>
+                {timing?.silence_sec != null ? formatClock(timing.silence_sec) : ""}
+                {timing?.silence_sec != null && timing?.silence_pct != null ? " · " : ""}
+                {timing?.silence_pct != null ? `${Math.round(Number(timing.silence_pct))}%` : ""}
+              </strong>
+            </div>
+          ) : null}
+          {timing?.hold_time_s != null ? (
+            <div>
+              <span>Hold</span>
+              <strong>{formatClock(timing.hold_time_s)}</strong>
+            </div>
+          ) : null}
+          {timing?.call_datetime ? (
+            <div>
+              <span>Call time</span>
+              <strong>
+                {Number.isNaN(Date.parse(timing.call_datetime))
+                  ? timing.call_datetime
+                  : new Date(timing.call_datetime).toLocaleString()}
+              </strong>
+            </div>
+          ) : null}
         </div>
       </section>
 
       <div className="report-grid">
+        {insights ? (
+          <section
+            className={`card wide-card settings-accordion reveal${insightsOpen ? " open" : ""}`}
+            style={{ ["--reveal-delay" as string]: "40ms" }}
+          >
+            <button
+              type="button"
+              className="settings-accordion-trigger"
+              aria-expanded={insightsOpen}
+              onClick={() => setInsightsOpen((v) => !v)}
+            >
+              <span className="settings-accordion-titles">
+                <strong>Call notes</strong>
+              </span>
+              <span className="settings-accordion-meta">
+                {sentiment ? (
+                  <Chip tone={sentimentTone}>
+                    {sentiment[0].toUpperCase() + sentiment.slice(1)}
+                  </Chip>
+                ) : null}
+                <span className="settings-accordion-toggle" aria-hidden>
+                  {insightsOpen ? "Hide" : "Show"}
+                </span>
+              </span>
+            </button>
+            <div className="settings-accordion-panel" aria-hidden={!insightsOpen}>
+              <div className="settings-accordion-body call-notes">
+                {leadSummary ? <p className="call-notes-summary">{leadSummary}</p> : null}
+                <div className="call-notes-facts">
+                  {insights.call_nature ? (
+                    <div>
+                      <p className="call-notes-label">What the call was about</p>
+                      <strong>{insights.call_nature}</strong>
+                    </div>
+                  ) : null}
+                  {insights.product ? (
+                    <div>
+                      <p className="call-notes-label">Product</p>
+                      <strong>
+                        {insights.product.charAt(0).toUpperCase() + insights.product.slice(1)}
+                      </strong>
+                    </div>
+                  ) : null}
+                  <div>
+                    <p className="call-notes-label">Satisfaction</p>
+                    <strong>
+                      {insights.csat && insights.csat !== "unclear"
+                        ? insights.csat.charAt(0).toUpperCase() + insights.csat.slice(1)
+                        : "Not clear"}
+                    </strong>
+                  </div>
+                  <div>
+                    <p className="call-notes-label">Resolved</p>
+                    <strong>
+                      {insights.fcr === "yes" ? "Yes" : insights.fcr === "no" ? "No" : "Not clear"}
+                    </strong>
+                  </div>
+                </div>
+                {cruxRows(insights).length ? (
+                  <div className="call-notes-block">
+                    <p className="call-notes-label">What happened</p>
+                    <ul className="call-notes-points">
+                      {cruxRows(insights).map(([label, point]) => (
+                        <li key={label}>
+                          <strong>{label}.</strong> {point}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+                {insights.sentiment_path?.length ? (
+                  <div className="call-notes-block">
+                    <p className="call-notes-label">Mood through the call</p>
+                    <div className="chip-row">
+                      {insights.sentiment_path.map((point) => (
+                        <Chip key={`${point.at}-${point.sentiment}`}>
+                          {point.at} {point.sentiment}
+                        </Chip>
+                      ))}
+                    </div>
+                    {insights.mood_drop ? (
+                      <p className="hint">
+                        Mood dropped{insights.mood_drop_at ? ` at ${insights.mood_drop_at}` : ""}.
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
+                {insights.red_flags?.length ? (
+                  <div className="call-notes-block">
+                    <p className="call-notes-label">Red-flag phrases</p>
+                    <div className="chip-row">
+                      {insights.red_flags.map((flag) => (
+                        <Chip key={flag}>{flag}</Chip>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+                {insights.keywords?.length ? (
+                  <div className="call-notes-block">
+                    <p className="call-notes-label">Keywords</p>
+                    <div className="chip-row">
+                      {insights.keywords.map((word) => (
+                        <Chip key={word}>{word}</Chip>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+                {insights.coaching ? (
+                  <div className="call-notes-block">
+                    <p className="call-notes-label">Coaching</p>
+                    <p className="call-notes-coaching">{insights.coaching}</p>
+                  </div>
+                ) : null}
+                <div className="call-notes-facts">
+                  <div>
+                    <p className="call-notes-label">Script</p>
+                    <strong>
+                      {insights.script_adherence
+                        ? insights.script_adherence === "not_set"
+                          ? "No script saved"
+                          : insights.script_adherence.charAt(0).toUpperCase() +
+                            insights.script_adherence.slice(1)
+                        : "Not checked on this call"}
+                    </strong>
+                  </div>
+                </div>
+                {insights.script_note ? <p className="muted">{insights.script_note}</p> : null}
+                {insights.script_steps?.length ? (
+                  <ul className="call-notes-points">
+                    {insights.script_steps.map((step) => (
+                      <li key={step.text}>
+                        <strong>{step.said ? (step.in_order ? "Said" : "Out of order") : "Not found"}.</strong>{" "}
+                        {step.text}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+                {moments.length ? (
+                  <div className="call-notes-block">
+                    <p className="call-notes-label">Moments to review</p>
+                    <ul className="call-notes-points">
+                      {moments.map((item) => {
+                        const stamp =
+                          item.timestamp ||
+                          (item.evidence || item.explanation || "").match(/\d{1,2}:\d{2}/)?.[0] ||
+                          "";
+                        const sec = stamp ? clockToSec(stamp) : null;
+                        return (
+                          <li key={`${item.id}-${stamp}`}>
+                            {sec != null ? (
+                              <button
+                                type="button"
+                                className="linkish"
+                                onClick={() => setFocus({ sec, tick: Date.now() })}
+                              >
+                                {stamp}
+                              </button>
+                            ) : (
+                              <strong>{stamp || "—"}</strong>
+                            )}{" "}
+                            {item.name}
+                            {item.explanation ? ` — ${item.explanation}` : ""}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                ) : null}
+                <div className="call-notes-block">
+                  <p className="call-notes-label">Notes</p>
+                  <textarea
+                    className="call-notes-input"
+                    rows={3}
+                    value={noteDraft}
+                    placeholder="Context for this call, such as a difficult customer or a system delay"
+                    onChange={(e) => setNoteDraft(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={async () => {
+                      setNoteMsg(null);
+                      const res = await apiFetch(`/api/runs/${jobId}/notes`, {
+                        method: "PUT",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ text: noteDraft }),
+                      });
+                      if (!res.ok) {
+                        setNoteMsg("Could not save the note");
+                        return;
+                      }
+                      onNotes(noteDraft.trim());
+                      setNoteMsg("Note saved");
+                    }}
+                  >
+                    Save note
+                  </button>
+                  {noteMsg ? <p className="hint">{noteMsg}</p> : null}
+                </div>
+              </div>
+            </div>
+          </section>
+        ) : null}
         <section
           className={`card wide-card settings-accordion reveal${compareOpen ? " open" : ""}`}
           style={{ ["--reveal-delay" as string]: "80ms" }}
@@ -463,9 +615,7 @@ export default function CallReport({
                     <thead>
                       <tr>
                         <th>Parameter</th>
-                        <th>QACC</th>
-                        <th>AI</th>
-                        <th>Δ</th>
+                        <th>Score</th>
                         <th>Evidence</th>
                       </tr>
                     </thead>
@@ -477,10 +627,6 @@ export default function CallReport({
                             <div className="muted-cell">max {c.max_points}</div>
                           </td>
                           <td className="mono">
-                            {c.qacc_score ?? "—"}
-                            <div className="muted-cell">{c.qacc_outcome || ""}</div>
-                          </td>
-                          <td className="mono">
                             {c.ai_score ?? "—"}
                             <div className="muted-cell">
                               {c.ai_outcome || ""}
@@ -488,19 +634,6 @@ export default function CallReport({
                                 ? ` · ${Math.round(c.ai_confidence * 100)}%`
                                 : ""}
                             </div>
-                          </td>
-                          <td className="mono">
-                            {c.discrepancy ? (
-                              <span className="warn-text">
-                                {c.score_delta == null
-                                  ? "≠"
-                                  : c.score_delta > 0
-                                    ? `+${c.score_delta}`
-                                    : c.score_delta}
-                              </span>
-                            ) : (
-                              <span className="ok-text">✓</span>
-                            )}
                           </td>
                           <td>
                             {c.timestamp ? <em className="hint">{c.timestamp} · </em> : null}
@@ -516,95 +649,31 @@ export default function CallReport({
           </div>
         </section>
 
-        {canReview ? (
-          <section
-            className="card reveal"
-            style={{ ["--reveal-delay" as string]: "120ms" }}
-          >
-            <div className="card-head">
-              <h2>Review</h2>
-            </div>
-            <label className="field">
-              <span>Reviewer</span>
-              <input value={reviewer} onChange={(e) => setReviewer(e.target.value)} />
-            </label>
-            <label className="field">
-              <span>Notes</span>
-              <textarea
-                rows={2}
-                value={reason}
-                onChange={(e) => setReason(e.target.value)}
-                placeholder="Optional"
-              />
-            </label>
-            <label className="field">
-              <span>Corrected score</span>
-              <input
-                type="number"
-                min={0}
-                max={100}
-                step={0.1}
-                value={corrected}
-                onChange={(e) => setCorrected(e.target.value)}
-              />
-            </label>
-            <div className="review-actions">
-              <button type="button" className="run" disabled={busy} onClick={() => submit("confirm")}>
-                Confirm
-              </button>
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={busy}
-                onClick={() => submit("reject")}
-              >
-                Reject
-              </button>
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={busy}
-                onClick={() => submit("correct")}
-              >
-                Correct
-              </button>
-            </div>
-            {err ? <p className="error">{err}</p> : null}
-          </section>
-        ) : r.review ? (
-          <section
-            className="card reveal"
-            style={{ ["--reveal-delay" as string]: "120ms" }}
-          >
-            <div className="card-head">
-              <h2>Review decision</h2>
-            </div>
-            <p>
-              <strong className="review-decision-label">
-                {(r.review.decision || "—").replace(/_/g, " ")}
-              </strong>{" "}
-              by {r.review.reviewer || "—"}
-            </p>
-            {r.review.reason ? <p className="muted">{r.review.reason}</p> : null}
-            <p className="muted review-when">{formatWhen(r.review.at)}</p>
-          </section>
-        ) : null}
-
         <section
-          className="card reveal"
+          className="card wide-card reveal"
           style={{ ["--reveal-delay" as string]: "160ms" }}
         >
           <div className="card-head">
             <h2>Dialogue</h2>
           </div>
+          {jobId ? (
+            <audio
+              className="call-audio"
+              controls
+              preload="none"
+              src={withBase(`/api/runs/${encodeURIComponent(jobId)}/audio`)}
+            />
+          ) : null}
           {result.dialogue ? (
-            <DialogueText text={result.dialogue} />
+            <DialogueText
+              text={result.dialogue}
+              focusSec={focus?.sec ?? null}
+              focusTick={focus?.tick ?? 0}
+            />
           ) : (
             <p className="empty">None</p>
           )}
         </section>
-
-        <CloudPayloadsCard jobId={jobId} />
       </div>
     </div>
   );

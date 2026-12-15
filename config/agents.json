@@ -1,0 +1,24 @@
+{
+  "agents": [
+    {
+      "id": "Suheer",
+      "name": "Suheer",
+      "campaign": "ABC",
+      "team": "Team 1"
+    },
+    {
+      "id": "Talha",
+      "name": "Talha",
+      "campaign": "DEF",
+      "team": "Team 2"
+    }
+  ],
+  "campaigns": [
+    "ABC",
+    "DEF"
+  ],
+  "teams": [
+    "Team 1",
+    "Team 2"
+  ]
+}

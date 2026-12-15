@@ -8,9 +8,10 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import AnimatedNumber from "./AnimatedNumber";
-import { DONUT, DualScoreChart, MetricBarChart, MetricDonut } from "./charts";
+import { DualScoreChart, MetricBarChart, MetricDonut } from "./charts";
 import IconButton, { TrashIcon } from "./IconButton";
-import { formatWhen, humanLabel } from "./format";
+import { formatWhen } from "./format";
+import { apiFetch, withBase } from "./publicPath";
 import type {
   AiHighlightItem,
   AiHighlights,
@@ -20,12 +21,12 @@ import type {
 
 type RecentSortKey =
   | "call"
-  | "category"
-  | "outcome"
-  | "qacc"
-  | "ai"
-  | "revised"
-  | "status"
+  | "agent"
+  | "product"
+  | "sentiment"
+  | "score"
+  | "satisfaction"
+  | "resolved"
   | "when";
 
 type SortLevel = { key: RecentSortKey; dir: "asc" | "desc" };
@@ -35,28 +36,261 @@ const MIN_PAGE_SIZE = 1;
 const MAX_PAGE_SIZE = 500;
 const DEFAULT_SORT: SortLevel[] = [{ key: "when", dir: "desc" }];
 
+function mergeOptionNames(preferred: string[], found: string[]): string[] {
+  const byKey = new Map<string, string>();
+  for (const name of [...preferred, ...found]) {
+    const text = name.trim();
+    if (!text || text.toLowerCase() === "unclear") continue;
+    const key = text.toLowerCase();
+    if (!byKey.has(key)) byKey.set(key, text);
+  }
+  return [...byKey.values()].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+}
+
+function shownAgent(name?: string | null, id?: string | null): string {
+  const text = (name || id || "").trim();
+  if (!text || text.toLowerCase() === "unknown") return "—";
+  return text;
+}
+
+function rollupRows(rows: RunSummary[], labelOf: (row: RunSummary) => string) {
+  const grouped = new Map<
+    string,
+    { calls: number; escalations: number; frustration: number; thanks: number; phrases: Map<string, number> }
+  >();
+  for (const row of rows) {
+    const label = labelOf(row);
+    const bucket = grouped.get(label) || {
+      calls: 0,
+      escalations: 0,
+      frustration: 0,
+      thanks: 0,
+      phrases: new Map<string, number>(),
+    };
+    bucket.calls += 1;
+    if (row.escalation) bucket.escalations += 1;
+    if (row.frustration) bucket.frustration += 1;
+    if (row.appreciation) bucket.thanks += 1;
+    for (const phrase of row.red_flags || []) {
+      bucket.phrases.set(phrase, (bucket.phrases.get(phrase) || 0) + 1);
+    }
+    grouped.set(label, bucket);
+  }
+  return [...grouped.entries()]
+    .map(([name, bucket]) => ({
+      name,
+      calls: bucket.calls,
+      escalations: bucket.escalations,
+      frustration: bucket.frustration,
+      thanks: bucket.thanks,
+      phrases: [...bucket.phrases.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .map(([phrase, count]) => `${phrase} ${count}`),
+    }))
+    .sort((a, b) => b.calls - a.calls);
+}
+
+const REPORT_COLUMNS: { id: string; label: string; cell: (row: RunSummary) => string }[] = [
+  { id: "call", label: "Call", cell: (row) => row.source_name || "" },
+  { id: "agent", label: "Agent", cell: (row) => shownAgent(row.officer_name, row.officer_id) },
+  { id: "campaign", label: "Campaign", cell: (row) => row.campaign || "" },
+  { id: "team", label: "Team", cell: (row) => row.team || "" },
+  { id: "product", label: "Product", cell: (row) => row.product || "" },
+  { id: "sentiment", label: "Sentiment", cell: (row) => row.sentiment || "" },
+  { id: "score", label: "Score", cell: (row) => (row.ai_overall == null ? "" : String(row.ai_overall)) },
+  { id: "satisfaction", label: "Satisfaction", cell: (row) => row.csat || "" },
+  { id: "resolved", label: "Resolved", cell: (row) => row.fcr || "" },
+  { id: "coaching", label: "Coaching", cell: (row) => row.coaching || "" },
+  {
+    id: "when",
+    label: "When",
+    cell: (row) => {
+      const shown = formatWhen(row.updated_at || row.created_at);
+      return shown === "—" ? "" : shown;
+    },
+  },
+];
+
+function learningPlans(rows: RunSummary[]) {
+  const byAgent = new Map<string, RunSummary[]>();
+  for (const row of rows) {
+    const name = shownAgent(row.officer_name, row.officer_id);
+    const label = name === "—" ? "No agent tagged" : name;
+    const list = byAgent.get(label) || [];
+    list.push(row);
+    byAgent.set(label, list);
+  }
+  const plans: { agent: string; text: string }[] = [];
+  for (const [agent, calls] of byAgent) {
+    const gaps = new Map<string, number>();
+    for (const row of calls) {
+      const seen = new Set<string>();
+      for (const item of row.ai_highlights?.negative || []) {
+        const gap = (item.name || "").trim();
+        const key = gap.toLowerCase();
+        if (!gap || seen.has(key)) continue;
+        seen.add(key);
+        gaps.set(gap, (gaps.get(gap) || 0) + 1);
+      }
+    }
+    const repeated = [...gaps.entries()].filter(([, count]) => count >= 2).sort((a, b) => b[1] - a[1]);
+    if (!repeated.length) continue;
+    const latest = [...calls].sort((a, b) =>
+      String(b.updated_at || b.created_at || "").localeCompare(String(a.updated_at || a.created_at || ""))
+    );
+    const note = (latest.find((row) => (row.coaching || "").trim())?.coaching || "").trim();
+    const practice = repeated
+      .slice(0, 3)
+      .map(([gap, count]) => `${gap} (${count} calls)`)
+      .join(", ");
+    const text = note
+      ? `Practice ${practice}. Latest note: ${note.length > 160 ? `${note.slice(0, 157).trimEnd()}…` : note}`
+      : `Practice ${practice}.`;
+    plans.push({ agent, text });
+  }
+  return plans.sort((a, b) => a.agent.localeCompare(b.agent));
+}
+
+function RollupTable({
+  label,
+  rows,
+}: {
+  label: string;
+  rows: { name: string; calls: number; escalations: number; frustration: number; thanks: number; phrases: string[] }[];
+}) {
+  if (!rows.length) return <p className="muted">No scored calls in this view.</p>;
+  return (
+    <table className="rollup-table">
+      <colgroup>
+        <col className="rollup-name" />
+        <col className="rollup-count" />
+        <col className="rollup-count" />
+        <col className="rollup-count" />
+        <col className="rollup-count" />
+        <col className="rollup-phrases" />
+      </colgroup>
+      <thead>
+        <tr>
+          <th>{label}</th>
+          <th>Calls</th>
+          <th>Escalations</th>
+          <th>Frustration</th>
+          <th>Thanks</th>
+          <th>Phrases</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((row) => (
+          <tr key={row.name}>
+            <td>{row.name}</td>
+            <td>{row.calls}</td>
+            <td>{row.escalations}</td>
+            <td>{row.frustration}</td>
+            <td>{row.thanks}</td>
+            <td>{row.phrases.length ? row.phrases.join(", ") : "—"}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function agentRollups(rows: RunSummary[]) {
+  return rollupRows(rows, (row) => {
+    const name = shownAgent(row.officer_name, row.officer_id);
+    return name === "—" ? "No agent tagged" : name;
+  });
+}
+
+function recurringIssues(rows: RunSummary[]) {
+  const counts = new Map<string, { label: string; count: number }>();
+  for (const row of rows) {
+    const raw = (row.issue || row.call_nature || "").trim();
+    if (raw.length < 4) continue;
+    const key = raw.toLowerCase().replace(/\s+/g, " ");
+    const current = counts.get(key) || { label: raw, count: 0 };
+    current.count += 1;
+    counts.set(key, current);
+  }
+  return [...counts.values()]
+    .filter((item) => item.count >= 2)
+    .sort((a, b) => b.count - a.count);
+}
+
+function shownLabel(value?: string | null): string {
+  const text = (value || "").trim();
+  if (!text || text.toLowerCase() === "unclear") return "—";
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function shownProduct(r: RunSummary): string {
+  const product = shownLabel(r.product);
+  if (product !== "—" && product.toLowerCase() !== "other") return product;
+  return shownLabel(r.call_nature);
+}
+
+const SATISFACTION_SCALE = [
+  { key: "high", name: "High", color: "#2a78d6" },
+  { key: "neutral", name: "Neutral", color: "#283044" },
+  { key: "low", name: "Low", color: "#64708a" },
+  { key: "unclear", name: "Not clear", color: "#d41f1c" },
+] as const;
+
+const PRODUCT_CHOICES = ["debit card", "credit card", "loan", "account", "other"];
+
+const SENTIMENT_SCALE = [
+  { key: "pleasant", name: "Pleasant", color: "#2a78d6" },
+  { key: "neutral", name: "Neutral", color: "#283044" },
+  { key: "unpleasant", name: "Unpleasant", color: "#d41f1c" },
+] as const;
+
+function fixedSlices(
+  rows: RunSummary[],
+  pick: (row: RunSummary) => string | null | undefined,
+  scale: readonly { key: string; name: string; color: string }[]
+): { name: string; value: number; color: string }[] {
+  const counts = new Map(scale.map((item) => [item.key, 0]));
+  for (const row of rows) {
+    const raw = (pick(row) || "").trim().toLowerCase();
+    if (!counts.has(raw)) continue;
+    counts.set(raw, (counts.get(raw) || 0) + 1);
+  }
+  return scale.map((item) => ({
+    name: item.name,
+    value: counts.get(item.key) || 0,
+    color: item.color,
+  }));
+}
+
+function shownResolved(value?: string | null): string {
+  const text = (value || "").trim().toLowerCase();
+  if (text === "yes") return "Yes";
+  if (text === "no") return "No";
+  return "—";
+}
+
 function defaultDirFor(col: RecentSortKey): "asc" | "desc" {
-  return col === "when" || col === "qacc" || col === "ai" || col === "revised"
-    ? "desc"
-    : "asc";
+  return col === "when" || col === "score" ? "desc" : "asc";
 }
 
 function recentSortValue(r: RunSummary, key: RecentSortKey): string | number {
   switch (key) {
     case "call":
       return (r.call_id || r.source_name || "").toLowerCase();
-    case "category":
-      return (r.call_category || "").toLowerCase();
-    case "outcome":
-      return (r.classification_label || r.classification || "").toLowerCase();
-    case "qacc":
-      return r.qacc_overall ?? -Infinity;
-    case "ai":
+    case "agent":
+      return shownAgent(r.officer_name, r.officer_id) === "—"
+        ? ""
+        : shownAgent(r.officer_name, r.officer_id).toLowerCase();
+    case "product":
+      return (shownProduct(r) === "—" ? "" : shownProduct(r)).toLowerCase();
+    case "sentiment":
+      return (r.sentiment || "").toLowerCase();
+    case "score":
       return r.ai_overall ?? -Infinity;
-    case "revised":
-      return r.confirmed_score ?? r.proposed_revised_score ?? -Infinity;
-    case "status":
-      return statusChip(r).label.toLowerCase();
+    case "satisfaction":
+      return (r.csat || "").toLowerCase();
+    case "resolved":
+      return (r.fcr || "").toLowerCase();
     case "when":
       return Date.parse(r.updated_at || r.created_at || "") || 0;
     default:
@@ -188,11 +422,13 @@ function RecentTable({
   selectedId,
   onOpenRun,
   onDeleteRun,
+  canDelete = true,
 }: {
   rows: RunSummary[];
   selectedId: string | null;
   onOpenRun: (id: string) => void;
   onDeleteRun: (id: string, label?: string) => void;
+  canDelete?: boolean;
 }) {
   const [sortLevels, setSortLevels] = useState<SortLevel[]>(DEFAULT_SORT);
   const [page, setPage] = useState(1);
@@ -335,55 +571,55 @@ function RecentTable({
                 onFlipDir={onFlipDir}
               />
               <SortTh
-                label="Category"
-                col="category"
-                level={levelFor("category")}
-                priority={priorityFor("category")}
+                label="Agent"
+                col="agent"
+                level={levelFor("agent")}
+                priority={priorityFor("agent")}
                 multiActive={sortLevels.length > 1}
                 onToggle={onToggleSort}
                 onFlipDir={onFlipDir}
               />
               <SortTh
-                label="Outcome"
-                col="outcome"
-                level={levelFor("outcome")}
-                priority={priorityFor("outcome")}
+                label="Product"
+                col="product"
+                level={levelFor("product")}
+                priority={priorityFor("product")}
                 multiActive={sortLevels.length > 1}
                 onToggle={onToggleSort}
                 onFlipDir={onFlipDir}
               />
               <SortTh
-                label="QACC"
-                col="qacc"
-                level={levelFor("qacc")}
-                priority={priorityFor("qacc")}
+                label="Sentiment"
+                col="sentiment"
+                level={levelFor("sentiment")}
+                priority={priorityFor("sentiment")}
                 multiActive={sortLevels.length > 1}
                 onToggle={onToggleSort}
                 onFlipDir={onFlipDir}
               />
               <SortTh
-                label="AI"
-                col="ai"
-                level={levelFor("ai")}
-                priority={priorityFor("ai")}
+                label="Score"
+                col="score"
+                level={levelFor("score")}
+                priority={priorityFor("score")}
                 multiActive={sortLevels.length > 1}
                 onToggle={onToggleSort}
                 onFlipDir={onFlipDir}
               />
               <SortTh
-                label="Revised"
-                col="revised"
-                level={levelFor("revised")}
-                priority={priorityFor("revised")}
+                label="Satisfaction"
+                col="satisfaction"
+                level={levelFor("satisfaction")}
+                priority={priorityFor("satisfaction")}
                 multiActive={sortLevels.length > 1}
                 onToggle={onToggleSort}
                 onFlipDir={onFlipDir}
               />
               <SortTh
-                label="Status"
-                col="status"
-                level={levelFor("status")}
-                priority={priorityFor("status")}
+                label="Resolved"
+                col="resolved"
+                level={levelFor("resolved")}
+                priority={priorityFor("resolved")}
                 multiActive={sortLevels.length > 1}
                 onToggle={onToggleSort}
                 onFlipDir={onFlipDir}
@@ -504,19 +740,18 @@ function RecentTable({
                   </div>
                 ) : null}
               </th>
-              <th aria-label="Actions" />
+              {canDelete ? <th aria-label="Actions" /> : null}
             </tr>
           </thead>
           <tbody>
             {pageRows.length === 0 ? (
               <tr className="empty-row">
-                <td colSpan={9}>
+                <td colSpan={canDelete ? 9 : 8}>
                   <p className="empty">No rows match the current filters.</p>
                 </td>
               </tr>
             ) : (
               pageRows.map((r: RunSummary) => {
-                const chip = statusChip(r);
                 return (
                   <tr
                     key={r.id}
@@ -524,35 +759,20 @@ function RecentTable({
                     onClick={() => onOpenRun(r.id)}
                   >
                     <td>
-                      <strong>{r.call_id || r.source_name}</strong>
-                      <div className="muted-cell">
-                        {r.officer_name || r.officer_id || "—"}
-                      </div>
+                      <strong>{(r.source_name || r.call_id || "").replace(/\.(mp3|wav|m4a)$/i, "")}</strong>
                     </td>
-                    <td>{r.call_category || "—"}</td>
-                    <td>
-                      <span className="outcome-cell">
-                        <span className="outcome-text">
-                          {r.classification_label || r.classification || "—"}
-                        </span>
-                        {r.discrepancy_count ? (
-                          <span className="tag warn">{r.discrepancy_count} Δ</span>
-                        ) : null}
-                      </span>
-                    </td>
-                    <td className="mono">{r.qacc_overall ?? "—"}</td>
+                    <td>{shownAgent(r.officer_name, r.officer_id)}</td>
+                    <td>{shownProduct(r)}</td>
+                    <td>{shownLabel(r.sentiment)}</td>
                     <td className="ai-score-cell">
                       <AiScoreHover score={r.ai_overall} highlights={r.ai_highlights} />
                     </td>
-                    <td className="mono">
-                      {r.confirmed_score ?? r.proposed_revised_score ?? "—"}
-                    </td>
-                    <td>
-                      <span className={`chip chip-${chip.tone}`}>{chip.label}</span>
-                    </td>
+                    <td>{shownLabel(r.csat)}</td>
+                    <td>{shownResolved(r.fcr)}</td>
                     <td className="muted-cell">
                       {formatWhen(r.updated_at || r.created_at)}
                     </td>
+                    {canDelete ? (
                     <td className="actions-cell">
                       <IconButton
                         label={`Delete ${r.source_name}`}
@@ -565,6 +785,7 @@ function RecentTable({
                         <TrashIcon />
                       </IconButton>
                     </td>
+                    ) : null}
                   </tr>
                 );
               })
@@ -643,6 +864,7 @@ type Props = {
   onOpenRun: (id: string) => void;
   onDeleteRun: (id: string, label?: string) => void;
   onEvaluate?: () => void;
+  canDelete?: boolean;
   selectedId: string | null;
 };
 
@@ -678,16 +900,6 @@ function Kpi({
       {hint ? <em className="kpi-hint">{hint}</em> : null}
     </div>
   );
-}
-
-function statusChip(r: RunSummary) {
-  if (r.classification === "unable_to_evaluate") return { tone: "bad", label: "Unable" };
-  if (r.provisional === false) return { tone: "good", label: "Final" };
-  if (r.classification === "pending_review" || r.review_status === "pending_review")
-    return { tone: "warn", label: "Pending review" };
-  if (r.discrepancy_count && r.discrepancy_count > 0)
-    return { tone: "warn", label: r.review_status || "Provisional" };
-  return { tone: "default", label: r.review_status || "Provisional" };
 }
 
 function concisePoint(item: AiHighlightItem) {
@@ -878,16 +1090,6 @@ const I = {
   ),
 };
 
-function downloadMis(format: "csv" | "xlsx") {
-  const a = document.createElement("a");
-  a.href = `/api/dashboard/mis-export?format=${format}`;
-  a.download = "";
-  a.rel = "noopener";
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-}
-
 type FieldDot = {
   bx: number;
   by: number;
@@ -896,12 +1098,10 @@ type FieldDot = {
 };
 
 function MisHeroBanner({
-  avgQacc,
   avgAi,
   sampleCount,
   onEvaluate,
 }: {
-  avgQacc: number;
   avgAi: number;
   sampleCount: number;
   onEvaluate?: () => void;
@@ -1088,23 +1288,15 @@ function MisHeroBanner({
               ? `Avg score · ${sampleCount} call${sampleCount === 1 ? "" : "s"}`
               : "Avg score"}
           </p>
-          <div className="mis-hero-proof-row">
-            <em>Original QACC</em>
-            <strong className="num">
-              <AnimatedNumber value={Math.round(avgQacc)} />
-              <span className="mis-hero-proof-unit">/100</span>
-            </strong>
-          </div>
           <div className="mis-hero-proof-row mis-hero-proof-ai">
-            <em>QACE AI score</em>
+            <em>AI quality score</em>
             <strong className="num">
               <AnimatedNumber value={Math.round(avgAi)} />
               <span className="mis-hero-proof-unit">/100</span>
             </strong>
           </div>
           <p className="mis-hero-proof-caption">
-            Mean quality scores — not run counts. QACC is the bank original; AI is the
-            secondary re-score.
+            Mean quality score across scored calls.
           </p>
         </div>
       </div>
@@ -1112,29 +1304,127 @@ function MisHeroBanner({
         <div className="mis-hero-brand">
           <img
             className="mis-hero-mark"
-            src="/brand/bank-alfalah-mark.svg"
+            src={withBase("/brand/bank-alfalah-mark.svg")}
             alt="Bank Alfalah"
             width={48}
             height={48}
             decoding="async"
           />
-          <span className="mis-hero-product">QACE</span>
+          <span className="mis-hero-product">QOC</span>
         </div>
-        <h1 className="mis-hero-title">Secondary evaluation you can trust</h1>
+        <h1 className="mis-hero-title">Quality evaluation you can trust</h1>
         <p className="mis-hero-sub">
-          AI re-scores Urdu contact-centre calls against QACC — discrepancies ready for human
-          review.
+          AI scores Urdu contact-centre calls and prepares the findings for review.
         </p>
         {onEvaluate ? (
           <div className="mis-hero-actions">
             <button type="button" className="run mis-hero-cta" onClick={onEvaluate}>
-              Re-evaluate a call
+              Evaluate a call
             </button>
           </div>
         ) : null}
       </div>
     </section>
   );
+}
+
+function FilterMenu({
+  label,
+  value,
+  options,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  options: { value: string; label: string }[];
+  onChange: (value: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const current = options.find((option) => option.value === value)?.label || label;
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointer = (event: globalThis.MouseEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onPointer);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  return (
+    <div
+      className={`filter-menu${open ? " open" : ""}${value !== options[0]?.value ? " active" : ""}`}
+      ref={rootRef}
+    >
+      <button
+        type="button"
+        className="filter-menu-btn"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label={label}
+        onClick={() => setOpen((currentOpen) => !currentOpen)}
+      >
+        <span>{current}</span>
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden>
+          <path
+            d={open ? "M4 10l4-4 4 4" : "M4 6l4 4 4-4"}
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      </button>
+      {open ? (
+        <ul className="filter-menu-list" role="listbox" aria-label={label}>
+          {options.map((option) => (
+            <li key={option.value}>
+              <button
+                type="button"
+                role="option"
+                aria-selected={option.value === value}
+                className={option.value === value ? "active" : undefined}
+                onClick={() => {
+                  onChange(option.value);
+                  setOpen(false);
+                }}
+              >
+                {option.label}
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
+function dailyTrend(rows: RunSummary[]) {
+  const buckets = new Map<string, { sum: number; n: number }>();
+  const ordered = [...rows]
+    .filter((row) => row.ai_overall != null && row.updated_at)
+    .sort((a, b) => String(a.updated_at).localeCompare(String(b.updated_at)));
+  for (const row of ordered) {
+    const day = String(row.updated_at).slice(0, 10);
+    const bucket = buckets.get(day) || { sum: 0, n: 0 };
+    bucket.sum += Number(row.ai_overall);
+    bucket.n += 1;
+    buckets.set(day, bucket);
+  }
+  return [...buckets.entries()].map(([day, bucket]) => ({
+    name: day.slice(5),
+    fullName: day,
+    qacc: 0,
+    ai: Math.round((bucket.sum / bucket.n) * 10) / 10,
+  }));
 }
 
 export default function Dashboard({
@@ -1144,8 +1434,75 @@ export default function Dashboard({
   onOpenRun,
   onDeleteRun,
   onEvaluate,
+  canDelete = true,
   selectedId,
 }: Props) {
+  const [query, setQuery] = useState("");
+  const [productFilter, setProductFilter] = useState("all");
+  const [sentimentFilter, setSentimentFilter] = useState("all");
+  const [agentFilter, setAgentFilter] = useState("all");
+  const [campaignFilter, setCampaignFilter] = useState("all");
+  const [teamFilter, setTeamFilter] = useState("all");
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
+  const [roster, setRoster] = useState<string[]>([]);
+  const [campaignNames, setCampaignNames] = useState<string[]>([]);
+  const [teamNames, setTeamNames] = useState<string[]>([]);
+  const [hitIds, setHitIds] = useState<string[] | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportCols, setExportCols] = useState<string[]>(() => REPORT_COLUMNS.map((column) => column.id));
+  const exportRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    apiFetch("/api/agents")
+      .then((res) => (res.ok ? res.json() : { agents: [] }))
+      .then((body) => {
+        setRoster(
+          Array.isArray(body.agents)
+            ? body.agents.map((agent: { name?: string }) => String(agent.name || "").trim()).filter(Boolean)
+            : []
+        );
+        setCampaignNames(Array.isArray(body.campaigns) ? body.campaigns.map(String) : []);
+        setTeamNames(Array.isArray(body.teams) ? body.teams.map(String) : []);
+      })
+      .catch(() => {
+        setRoster([]);
+        setCampaignNames([]);
+        setTeamNames([]);
+      });
+  }, []);
+
+  useEffect(() => {
+    if (!exportOpen) return;
+    const onPointer = (event: globalThis.MouseEvent) => {
+      if (!exportRef.current?.contains(event.target as Node)) setExportOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setExportOpen(false);
+    };
+    document.addEventListener("mousedown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onPointer);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [exportOpen]);
+
+  useEffect(() => {
+    const q = query.trim();
+    if (q.length < 2) {
+      setHitIds(null);
+      return;
+    }
+    const handle = window.setTimeout(() => {
+      apiFetch(`/api/search?q=${encodeURIComponent(q)}`)
+        .then((res) => res.json())
+        .then((body) => setHitIds(Array.isArray(body.ids) ? body.ids : []))
+        .catch(() => setHitIds([]));
+    }, 250);
+    return () => window.clearTimeout(handle);
+  }, [query]);
+
   if (error) {
     return (
       <div className="insights">
@@ -1178,42 +1535,78 @@ export default function Dashboard({
 
   const t = data.totals;
   const tat = data.tat;
-  const classData = data.classification_breakdown.map((x) => ({
-    name: humanLabel(x.label),
-    value: x.count,
-    pct: x.pct,
-  }));
-  const catData = data.category_breakdown.map((x) => ({ name: x.label, value: x.count }));
-  // Short axis ticks (P1…) — full names in the list under the chart.
-  const paramData = data.parameter_discrepancies.map((x, i) => ({
-    name: `P${i + 1}`,
-    fullName: x.label,
-    value: x.count,
-  }));
-  const statusMix = data.status_mix || [];
-
-  const trend = [...data.recent].slice(0, 8).reverse().map((r, i) => {
-    const full =
-      (r.call_id && !/\.(mp3|wav|m4a)$/i.test(r.call_id) ? r.call_id : null) ||
-      r.source_name ||
-      `Sample ${i + 1}`;
-    return {
-      name: `S${String(i + 1).padStart(2, "0")}`,
-      fullName: full.replace(/\.(mp3|wav|m4a|ogg|flac|webm)$/i, ""),
-      qacc: r.qacc_overall ?? 0,
-      ai: r.ai_overall ?? 0,
-    };
+  const needle = query.trim().toLowerCase();
+  const view = data.recent.filter((row) => {
+    if (fromDate || toDate) {
+      const when = Date.parse(row.updated_at || row.created_at || "");
+      if (!Number.isFinite(when)) return false;
+      if (fromDate && when < dayStartMs(fromDate)) return false;
+      if (toDate && when > dayEndMs(toDate)) return false;
+    }
+    if (
+      agentFilter !== "all" &&
+      shownAgent(row.officer_name, row.officer_id).toLowerCase() !== agentFilter.toLowerCase()
+    ) {
+      return false;
+    }
+    if (
+      campaignFilter !== "all" &&
+      (row.campaign || "").trim().toLowerCase() !== campaignFilter.toLowerCase()
+    ) {
+      return false;
+    }
+    if (teamFilter !== "all" && (row.team || "").trim().toLowerCase() !== teamFilter.toLowerCase()) {
+      return false;
+    }
+    if (productFilter !== "all" && (row.product || "").trim().toLowerCase() !== productFilter) return false;
+    if (sentimentFilter !== "all" && (row.sentiment || "").toLowerCase() !== sentimentFilter) {
+      return false;
+    }
+    if (needle.length >= 2) {
+      if (hitIds) return hitIds.includes(row.id);
+      const blob = [
+        row.source_name,
+        row.product,
+        row.call_nature,
+        row.coaching,
+        row.notes,
+        ...(row.keywords || []),
+      ]
+        .join(" ")
+        .toLowerCase();
+      if (!blob.includes(needle)) return false;
+    }
+    return true;
   });
+  const productOptions = mergeOptionNames(
+    PRODUCT_CHOICES,
+    data.recent.map((row) => (row.product || "").trim())
+  );
+  const agentOptions = mergeOptionNames(
+    roster,
+    data.recent
+      .map((row) => shownAgent(row.officer_name, row.officer_id))
+      .filter((name) => name !== "—")
+  );
+  const productCounts = new Map<string, number>();
+  for (const row of view) {
+    const name = shownProduct(row);
+    if (name === "—") continue;
+    productCounts.set(name, (productCounts.get(name) || 0) + 1);
+  }
+  const catData = [...productCounts.entries()].map(([name, value]) => ({ name, value }));
+  const satisfactionData = fixedSlices(view, (row) => row.csat, SATISFACTION_SCALE);
+  const sentimentData = fixedSlices(view, (row) => row.sentiment, SENTIMENT_SCALE);
+  const statusMix = data.status_mix || [];
+  const trend = dailyTrend(view);
+  const coachingRows = view.filter((row) => (row.coaching || "").trim());
+  const plans = learningPlans(view);
+  const moodRows = view.filter((row) => row.mood_drop);
+  const coverage = data.agent_coverage;
 
   const scorePairs = data.score_pairs || [];
   const scoreSample =
     scorePairs.length > 0 ? scorePairs.length : trend.length > 0 ? trend.length : t.evaluated;
-  const avgQacc =
-    scorePairs.length > 0
-      ? scorePairs.reduce((s, p) => s + Number(p.qacc_overall ?? 0), 0) / scorePairs.length
-      : trend.length > 0
-        ? trend.reduce((s, p) => s + p.qacc, 0) / trend.length
-        : 0;
   const avgAi =
     scorePairs.length > 0
       ? scorePairs.reduce((s, p) => s + Number(p.ai_overall ?? 0), 0) / scorePairs.length
@@ -1224,7 +1617,6 @@ export default function Dashboard({
   return (
     <div className="insights">
       <MisHeroBanner
-        avgQacc={avgQacc}
         avgAi={avgAi}
         sampleCount={scoreSample}
         onEvaluate={onEvaluate}
@@ -1242,27 +1634,27 @@ export default function Dashboard({
           delay={140}
         />
         <Kpi
-          label="Gaps"
-          value={t.with_discrepancies}
-          hint={`${t.discrepancy_rate_pct}% discrepancy rate`}
+          label="Unpleasant"
+          value={(data.sentiment_breakdown || []).find((x) => x.label.toLowerCase() === "unpleasant")?.count || 0}
+          hint="Calls with a negative experience"
           tone="amber"
           icon={I.delta}
           delay={180}
         />
         <Kpi
-          label="Pending"
-          value={t.pending_review}
-          hint="Awaiting review"
+          label="Satisfaction"
+          value={(data.csat_breakdown || []).find((x) => x.label.toLowerCase() === "high")?.count || 0}
+          hint="Calls with high satisfaction"
           tone="brand"
-          icon={I.clock}
+          icon={I.stamp}
           delay={220}
         />
         <Kpi
-          label="Confirmed"
-          value={t.confirmed_adjustments}
-          hint="Finalized by QACE"
+          label="Resolved"
+          value={(data.fcr_breakdown || []).find((x) => x.label === "Yes")?.count || 0}
+          hint="Resolved on the call"
           tone="neutral"
-          icon={I.stamp}
+          icon={I.check}
           delay={260}
         />
       </div>
@@ -1273,21 +1665,13 @@ export default function Dashboard({
       >
         <div className="card-head mis-ops-head">
           <div className="mis-ops-titles">
-            <h2>Turnaround</h2>
-            <span>SLA {tat?.sla_minutes ?? 30} min</span>
-          </div>
-          <div className="mis-export">
-            <button type="button" className="btn-secondary" onClick={() => downloadMis("csv")}>
-              Export CSV
-            </button>
-            <button type="button" className="btn-secondary" onClick={() => downloadMis("xlsx")}>
-              Export Excel
-            </button>
+            <h2>Scoring time</h2>
+            <span>After upload</span>
           </div>
         </div>
         <div className="tat-grid">
           <Kpi
-            label="Avg TAT"
+            label="Average"
             value={tat?.avg_seconds != null ? tat.avg_seconds / 60 : 0}
             hint={tat?.avg_label || "No completed runs"}
             tone="blue"
@@ -1297,7 +1681,7 @@ export default function Dashboard({
             delay={40}
           />
           <Kpi
-            label="Median TAT"
+            label="Median"
             value={tat?.median_seconds != null ? tat.median_seconds / 60 : 0}
             hint={tat?.median_label || "No completed runs"}
             tone="neutral"
@@ -1307,13 +1691,15 @@ export default function Dashboard({
             delay={80}
           />
           <Kpi
-            label="Within SLA"
-            value={tat?.within_sla_pct ?? 0}
-            hint={
-              tat
-                ? `${tat.within_sla_count}/${tat.sample_count} completed ≤ ${tat.sla_minutes} min`
-                : "—"
+            label="Resolved"
+            value={
+              (data.fcr_breakdown || []).reduce((sum, row) => sum + row.count, 0)
+                ? (100 *
+                    ((data.fcr_breakdown || []).find((row) => row.label === "Yes")?.count || 0)) /
+                  (data.fcr_breakdown || []).reduce((sum, row) => sum + row.count, 0)
+                : 0
             }
+            hint="Share of calls resolved on the first contact"
             tone="green"
             icon={I.gauge}
             suffix="%"
@@ -1338,13 +1724,179 @@ export default function Dashboard({
         ) : null}
       </section>
 
+      <div className="call-filters">
+        <input
+          value={query}
+          placeholder="Search calls"
+          aria-label="Search calls"
+          onChange={(e) => setQuery(e.target.value)}
+        />
+        <input
+          type="date"
+          aria-label="From"
+          value={fromDate}
+          onChange={(e) => setFromDate(e.target.value)}
+        />
+        <input
+          type="date"
+          aria-label="To"
+          value={toDate}
+          min={fromDate || undefined}
+          onChange={(e) => setToDate(e.target.value)}
+        />
+        <FilterMenu
+          label="Agent"
+          value={agentFilter}
+          onChange={setAgentFilter}
+          options={[
+            { value: "all", label: "All agents" },
+            ...agentOptions.map((name) => ({ value: name, label: name })),
+          ]}
+        />
+        <FilterMenu
+          label="Campaign"
+          value={campaignFilter}
+          onChange={setCampaignFilter}
+          options={[
+            { value: "all", label: "All campaigns" },
+            ...mergeOptionNames(
+              campaignNames,
+              data.recent.map((row) => (row.campaign || "").trim())
+            ).map((name) => ({ value: name, label: name })),
+          ]}
+        />
+        <FilterMenu
+          label="Team"
+          value={teamFilter}
+          onChange={setTeamFilter}
+          options={[
+            { value: "all", label: "All teams" },
+            ...mergeOptionNames(
+              teamNames,
+              data.recent.map((row) => (row.team || "").trim())
+            ).map((name) => ({ value: name, label: name })),
+          ]}
+        />
+        <FilterMenu
+          label="Product"
+          value={productFilter}
+          onChange={setProductFilter}
+          options={[
+            { value: "all", label: "All products" },
+            ...productOptions.map((item) => ({
+              value: item.toLowerCase(),
+              label: item
+                .split(" ")
+                .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+                .join(" "),
+            })),
+          ]}
+        />
+        <FilterMenu
+          label="Sentiment"
+          value={sentimentFilter}
+          onChange={setSentimentFilter}
+          options={[
+            { value: "all", label: "All sentiments" },
+            { value: "pleasant", label: "Pleasant" },
+            { value: "neutral", label: "Neutral" },
+            { value: "unpleasant", label: "Unpleasant" },
+          ]}
+        />
+        <button
+          type="button"
+          className="btn-secondary"
+          disabled={
+            !query.trim() &&
+            !fromDate &&
+            !toDate &&
+            agentFilter === "all" &&
+            campaignFilter === "all" &&
+            teamFilter === "all" &&
+            productFilter === "all" &&
+            sentimentFilter === "all"
+          }
+          onClick={() => {
+            setQuery("");
+            setFromDate("");
+            setToDate("");
+            setAgentFilter("all");
+            setCampaignFilter("all");
+            setTeamFilter("all");
+            setProductFilter("all");
+            setSentimentFilter("all");
+          }}
+        >
+          Clear filters
+        </button>
+        <div className="export-menu" ref={exportRef}>
+          <button
+            type="button"
+            className="btn-secondary"
+            aria-expanded={exportOpen}
+            onClick={() => setExportOpen((open) => !open)}
+          >
+            Download report
+          </button>
+          {exportOpen ? (
+            <div className="export-panel" role="dialog" aria-label="Choose columns">
+              <p className="export-panel-title">Choose columns</p>
+              {REPORT_COLUMNS.map((column) => (
+                <label key={column.id} className="checkbox-field">
+                  <span>
+                    <input
+                      type="checkbox"
+                      checked={exportCols.includes(column.id)}
+                      onChange={() =>
+                        setExportCols((current) =>
+                          current.includes(column.id)
+                            ? current.filter((id) => id !== column.id)
+                            : [...current, column.id]
+                        )
+                      }
+                    />
+                    {column.label}
+                  </span>
+                </label>
+              ))}
+              <button
+                type="button"
+                className="run"
+                disabled={exportCols.length === 0}
+                onClick={() => {
+                  const chosen = REPORT_COLUMNS.filter((column) => exportCols.includes(column.id));
+                  const lines = view.map((row) =>
+                    chosen
+                      .map((column) => `"${column.cell(row).replace(/"/g, '""')}"`)
+                      .join(",")
+                  );
+                  const blob = new Blob(
+                    [[chosen.map((column) => column.label).join(","), ...lines].join("\n")],
+                    { type: "text/csv" }
+                  );
+                  const url = URL.createObjectURL(blob);
+                  const link = document.createElement("a");
+                  link.href = url;
+                  link.download = "qoc-calls.csv";
+                  link.click();
+                  URL.revokeObjectURL(url);
+                  setExportOpen(false);
+                }}
+              >
+                Download
+              </button>
+            </div>
+          ) : null}
+        </div>
+      </div>
+
       <div className="chart-grid">
         <section
           className="card chart-card reveal"
           style={{ ["--reveal-delay" as string]: "340ms" }}
         >
           <div className="card-head">
-            <h2>QACC vs AI</h2>
+            <h2>Score trend</h2>
           </div>
           {trend.length ? (
             <DualScoreChart data={trend} />
@@ -1358,28 +1910,25 @@ export default function Dashboard({
           style={{ ["--reveal-delay" as string]: "380ms" }}
         >
           <div className="card-head">
-            <h2>Outcomes</h2>
+            <h2>Satisfaction</h2>
           </div>
-          {classData.length ? (
+          {satisfactionData.length ? (
             <div className="outcome-layout">
-              <MetricDonut data={classData} />
+              <MetricDonut data={satisfactionData} />
               <ul className="legend-list">
-                {classData.map((d, i) => (
+                {satisfactionData.map((d) => (
                   <li key={d.name}>
                     <span className="legend-swatch-row">
-                      <i className="legend-swatch" style={{ background: DONUT[i % DONUT.length] }} />
+                      <i className="legend-swatch" style={{ background: d.color }} />
                       {d.name}
                     </span>
-                    <em>
-                      {d.value}
-                      {d.pct != null ? ` · ${d.pct}%` : ""}
-                    </em>
+                    <em>{d.value}</em>
                   </li>
                 ))}
               </ul>
             </div>
           ) : (
-            <p className="empty-panel">No outcomes to chart.</p>
+            <p className="empty-panel">No satisfaction scores yet.</p>
           )}
         </section>
 
@@ -1388,29 +1937,179 @@ export default function Dashboard({
           style={{ ["--reveal-delay" as string]: "420ms" }}
         >
           <div className="card-head">
-            <h2>Categories</h2>
+            <h2>Products</h2>
           </div>
           {catData.length ? (
             <MetricBarChart data={catData} />
           ) : (
-            <p className="empty-panel">No category mix yet.</p>
+            <p className="empty-panel">No product mix yet.</p>
           )}
         </section>
 
         <section
           className="card chart-card reveal"
-          style={{ ["--reveal-delay" as string]: "460ms" }}
+          style={{ ["--reveal-delay" as string]: "440ms" }}
         >
           <div className="card-head">
-            <h2>Parameter gaps</h2>
+            <h2>Sentiment</h2>
           </div>
-          {paramData.length ? (
-            <MetricBarChart data={paramData} />
+          {sentimentData.length ? (
+            <div className="outcome-layout">
+              <MetricDonut data={sentimentData} />
+              <ul className="legend-list">
+                {sentimentData.map((d) => (
+                  <li key={d.name}>
+                    <span className="legend-swatch-row">
+                      <i className="legend-swatch" style={{ background: d.color }} />
+                      {d.name}
+                    </span>
+                    <em>{d.value}</em>
+                  </li>
+                ))}
+              </ul>
+            </div>
           ) : (
-            <p className="empty-panel">No parameter gaps yet.</p>
+            <p className="empty-panel">No sentiment yet.</p>
           )}
         </section>
       </div>
+
+      <section className="card reveal">
+        <div className="card-head">
+          <h2>By agent</h2>
+        </div>
+        <RollupTable label="Agent" rows={agentRollups(view)} />
+      </section>
+
+      <section className="card reveal">
+        <div className="card-head">
+          <h2>By campaign</h2>
+        </div>
+        <RollupTable label="Campaign" rows={rollupRows(view, (row) => row.campaign || "No campaign")} />
+      </section>
+
+      <section className="card reveal">
+        <div className="card-head">
+          <h2>By team</h2>
+        </div>
+        <RollupTable label="Team" rows={rollupRows(view, (row) => row.team || "No team")} />
+      </section>
+
+      <section className="card reveal">
+        <div className="card-head">
+          <h2>Red-flag phrases</h2>
+        </div>
+        {view.some((row) => (row.red_flags || []).length) ? (
+          <ul className="call-notes-points">
+            {view
+              .filter((row) => (row.red_flags || []).length)
+              .map((row) => (
+                <li key={row.id}>
+                  <button type="button" className="linkish" onClick={() => onOpenRun(row.id)}>
+                    {(row.source_name || "").replace(/\.(mp3|wav|m4a)$/i, "")}
+                  </button>
+                  {` · ${(row.red_flags || []).join(", ")}`}
+                  {shownAgent(row.officer_name, row.officer_id) === "—"
+                    ? ""
+                    : ` · ${shownAgent(row.officer_name, row.officer_id)}`}
+                </li>
+              ))}
+          </ul>
+        ) : (
+          <p className="muted">No red-flag phrase in the calls on screen.</p>
+        )}
+      </section>
+
+      <section className="card reveal">
+        <div className="card-head">
+          <h2>Coming back</h2>
+        </div>
+        {recurringIssues(view).length ? (
+          <ul className="call-notes-points">
+            {recurringIssues(view).map((item) => (
+              <li key={item.label}>
+                {item.label} · {item.count} calls
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="muted">No complaint or request has come back more than once.</p>
+        )}
+      </section>
+
+      {moodRows.length ? (
+        <section className="card reveal">
+          <div className="card-head">
+            <h2>Mood dropped</h2>
+          </div>
+          <ul className="call-notes-points">
+            {moodRows.map((row) => (
+              <li key={row.id}>
+                <button type="button" className="linkish" onClick={() => onOpenRun(row.id)}>
+                  {(row.source_name || "").replace(/\.(mp3|wav|m4a)$/i, "")}
+                </button>
+                {row.mood_drop_at ? ` at ${row.mood_drop_at}` : ""}
+                {shownAgent(row.officer_name, row.officer_id) === "—"
+                  ? ""
+                  : ` · ${shownAgent(row.officer_name, row.officer_id)}`}
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+
+      {coverage ? (
+        <section className="card reveal">
+          <div className="card-head">
+            <h2>Agents not in the sample</h2>
+          </div>
+          {coverage.listed === 0 ? (
+            <p className="muted">
+              Add the agent list in Directory. Until then, the sample is only the calls someone uploads.
+            </p>
+          ) : coverage.missing.length === 0 ? (
+            <p className="muted">Every agent on the list has an evaluated call.</p>
+          ) : (
+            <ul className="call-notes-points">
+              {coverage.missing.map((agent) => (
+                <li key={agent.id}>{agent.name}</li>
+              ))}
+            </ul>
+          )}
+        </section>
+      ) : null}
+
+      <section className="card reveal">
+        <div className="card-head">
+          <h2>Learning plans</h2>
+        </div>
+        {plans.length ? (
+          <ul className="call-notes-points">
+            {plans.map((plan) => (
+              <li key={plan.agent}>
+                <strong>{plan.agent}.</strong> {plan.text}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="muted">No repeated gap on the calls in this view.</p>
+        )}
+      </section>
+
+      {coachingRows.length ? (
+        <section className="card reveal" style={{ ["--reveal-delay" as string]: "480ms" }}>
+          <div className="card-head">
+            <h2>Coaching</h2>
+          </div>
+          <ul className="call-notes-points">
+            {coachingRows.slice(0, 8).map((row) => (
+              <li key={row.id}>
+                <strong>{row.source_name.replace(/\.(mp3|wav|m4a)$/i, "")}</strong> {row.coaching}
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
 
       <section
         className="card reveal"
@@ -1419,14 +2118,15 @@ export default function Dashboard({
         <div className="card-head">
           <h2>All calls</h2>
         </div>
-        {data.recent.length === 0 ? (
-          <p className="empty">No completed runs yet.</p>
+        {view.length === 0 ? (
+          <p className="empty">No calls match.</p>
         ) : (
           <RecentTable
-            rows={data.recent}
+            rows={view}
             selectedId={selectedId}
             onOpenRun={onOpenRun}
             onDeleteRun={onDeleteRun}
+            canDelete={canDelete}
           />
         )}
       </section>

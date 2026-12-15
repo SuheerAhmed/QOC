@@ -112,61 +112,9 @@ CLOSING_REPAIR_HINT = (
 )
 
 
-_ASK_HINT_RE = re.compile(
-    r"(بتائیں|بتا\s*دیج|بتائیے|فرمائ|کیا\s|؟|\?|پلیز|please|مہربانی|مهربانی|"
-    r"نام|شناختی|سن\s*ایس|سی\s*این|CNIC|number|نمبر|تاریخ|تاریخِ|"
-    r"ویدائش|پیدائش|فون|موبائل)",
-    re.IGNORECASE,
-)
-_ACK_ONLY_RE = re.compile(
-    r"^(جی+|ہاں+|هان+|نعم|اوکے|اوکی|ok+|okay|yes+|ہمم+|اچھا+|ٹھیک+)[.،.!؟?\s]*$",
-    re.IGNORECASE,
-)
-
-
 def order_turns_for_display(turns: list[dict]) -> list[dict]:
-    """Put Agent ask before an overlapping short Customer answer (stereo clock lag).
-
-    Keeps original timestamps; only changes list order for readable Q→A.
-    Long Customer narrative overlapping a later Agent ask is left alone.
-    """
-    if len(turns) < 2:
-        return list(turns)
-
-    out = [dict(t) for t in turns]
-    # Stable passes: swap adjacent inverted Q/A pairs.
-    for _ in range(len(out)):
-        swapped = False
-        for i in range(len(out) - 1):
-            cust, agent = out[i], out[i + 1]
-            if cust.get("speaker") != "Customer" or agent.get("speaker") != "Agent":
-                continue
-            try:
-                c0, c1 = float(cust["start"]), float(cust["end"])
-                a0 = float(agent["start"])
-            except (TypeError, ValueError, KeyError):
-                continue
-            # Agent starts during / just after Customer start (channel lag), not a later topic.
-            if not (c0 < a0 <= c1 + 0.75):
-                continue
-            c_text = (cust.get("text") or "").strip()
-            a_text = (agent.get("text") or "").strip()
-            if not c_text or not a_text:
-                continue
-            if _ACK_ONLY_RE.match(c_text):
-                continue
-            words = len(re.findall(r"[\w؀-ۿ]+", c_text))
-            digitish = bool(re.search(r"[0-9٠-٩۰-۹]{4,}", c_text)) or words <= 10
-            if not digitish and words > 12:
-                continue
-            if not _ASK_HINT_RE.search(a_text):
-                continue
-            out[i], out[i + 1] = agent, cust
-            swapped = True
-            break
-        if not swapped:
-            break
-    return out
+    """Keep spoken order. A later question must not jump ahead of an earlier reply."""
+    return list(turns)
 
 # Digits already written with separators: 3-5-2-0-1 or 3 5 2 0 1
 _DIGIT_SEP_RE = re.compile(
@@ -648,6 +596,12 @@ _FEEDBACK_PHRASE_RE = re.compile(
 # Agents often say سلام علیکم (without leading ا) — treat as greeting too.
 _GREETING_PREFIX = r"(?:السلام\s*علیکم|اسلام\s*علیکم|سلام\s*علیکم)"
 
+_ORPHANED_WELCOME_SUBJECT_RE = re.compile(
+    rf"^(?P<head>(?:{_GREETING_PREFIX}[،,۔.!]?\s+)?)"
+    r"میں\s+(?=\[unclear\]\s+میں\s+خوش\s*آمدید"
+    r"(?:$|[،,۔.!؟?](?!\s*(?:کہت[اےی]|کہوں|کرت[اےی]|کریں))))"
+)
+
 _INTRO_NAME_SLOT_RE = re.compile(
     rf"(?P<head>^(?:{_GREETING_PREFIX})?[،,]?\s*(?:خوش\s*آمدید[،,]?\s*)?میں\s+)"
     r"(?P<name>.+?)"
@@ -858,6 +812,19 @@ def _canonical_agent_opening(*, feminine: bool = False) -> str:
         "السلام علیکم، میں [unclear] سے بات کر رہا ہوں، "
         "میں آپ کی کیا مدد کر سکتا ہوں؟"
     )
+
+
+def _short_readable(text: str) -> bool:
+    """A short phrase that is already words, not mush. Same rule on every call."""
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if not cleaned or cleaned == "[unclear]":
+        return False
+    words = re.findall(r"[\w؀-ۿ]+", cleaned)
+    if not 1 <= len(words) <= 4:
+        return False
+    if any(len(word) > 18 for word in words):
+        return False
+    return len(re.findall(r"[\u0600-\u06FFa-zA-Z]", cleaned)) >= 2
 
 
 def _is_garbage_opening(text: str) -> bool:
@@ -1546,6 +1513,10 @@ class TranscriptCorrector:
             text = repair_garbled_agent_opening(
                 text, orig_norm, opening_slot=opening_slot
             )
+            if opening_slot:
+                # The welcome stands alone; a stranded "I" implies a missing verb.
+                # Keep the unknown organization and any following offer of help.
+                text = _ORPHANED_WELCOME_SUBJECT_RE.sub(r"\g<head>", text)
             text = repair_garbled_agent_closing(
                 text, orig_norm, closing_slot=closing_slot
             )
@@ -1559,10 +1530,14 @@ class TranscriptCorrector:
                 and _is_garbage_opening(text)
                 and not _GREETING_CUES_RE.search(text)
                 and not _CLOSING_CUE_RE.search(text)
+                and not _short_readable(orig_norm)
+                and not _short_readable(text)
                 and text.strip()
                 not in {"جی", "جی جی", "ہاں", "ہاں جی", "ٹھیک ہے", "اوکے", "OK", "ok"}
             ):
                 text = "[unclear]"
+            elif text.strip() == "[unclear]" and _short_readable(orig_norm):
+                text = orig_norm
         return text
 
     def correct_turns(self, turns: list[dict]) -> list[dict]:
@@ -1837,7 +1812,6 @@ TRANSCRIPT:
 
     def correct_result(self, result: dict) -> dict:
         turns = result.get("turns") or result.get("segments") or []
-        # Display Q→A before chunking so batches see Agent ask near its answer.
         source = order_turns_for_display(turns)
         self.prime_pii(source)
         fixed = self.correct_turns(source)

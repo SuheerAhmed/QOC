@@ -66,6 +66,7 @@ export type Reevaluation = {
     parameter_scores?: Record<string, ParamScore>;
     summary?: string;
   };
+  insights?: CallInsights;
   comparisons?: Comparison[];
   discrepancies?: Comparison[];
   proposed_revised_score?: number | null;
@@ -84,6 +85,41 @@ export type Reevaluation = {
   } | null;
 };
 
+export type CallInsights = {
+  key_points?: string[];
+  sentiment?: string;
+  keywords?: string[];
+  call_nature?: string;
+  product?: string;
+  coaching?: string;
+  csat?: string;
+  fcr?: string;
+  repeat_caller?: string;
+  script_adherence?: string;
+  script_note?: string;
+  script_steps?: { text: string; said: boolean; in_order: boolean }[];
+  issue?: string;
+  request?: string;
+  commitment?: string;
+  next_step?: string;
+  sentiment_path?: { at: string; sentiment: string }[];
+  mood_drop?: boolean;
+  mood_drop_at?: string;
+  red_flags?: string[];
+  escalation?: boolean;
+  frustration?: boolean;
+  appreciation?: boolean;
+};
+
+export type CallTiming = {
+  duration_sec?: number | null;
+  speech_sec?: number | null;
+  silence_pct?: number | null;
+  silence_sec?: number | null;
+  hold_time_s?: number | null;
+  call_datetime?: string | null;
+};
+
 export type JobResult = {
   file: string;
   source_name?: string;
@@ -92,6 +128,7 @@ export type JobResult = {
   bullets?: string[];
   dialogue?: string;
   turn_count?: number;
+  call_timing?: CallTiming;
   reevaluation?: Reevaluation;
   processing_seconds?: number | null;
   processing_label?: string | null;
@@ -114,6 +151,7 @@ export type Job = {
   batch_index?: number | null;
   batch_total?: number | null;
   result?: JobResult | null;
+  notes?: string;
   error?: string | null;
 };
 
@@ -142,7 +180,25 @@ export type RunSummary = {
   call_id?: string;
   officer_id?: string;
   officer_name?: string;
+  campaign?: string | null;
+  team?: string | null;
   call_category?: string;
+  product?: string | null;
+  call_nature?: string | null;
+  sentiment?: string | null;
+  csat?: string | null;
+  fcr?: string | null;
+  keywords?: string[];
+  coaching?: string | null;
+  mood_drop?: boolean;
+  mood_drop_at?: string | null;
+  red_flags?: string[];
+  escalation?: boolean;
+  frustration?: boolean;
+  appreciation?: boolean;
+  issue?: string | null;
+  script_adherence?: string | null;
+  notes?: string | null;
   stt_engine?: string;
   llm_model?: string;
   turn_count?: number;
@@ -216,9 +272,13 @@ export type Dashboard = {
   status_mix?: { key: string; label: string; count: number; pct: number }[];
   classification_breakdown: { label: string; count: number; pct?: number; key?: string }[];
   category_breakdown: { label: string; count: number }[];
+  sentiment_breakdown?: { label: string; count: number }[];
+  csat_breakdown?: { label: string; count: number }[];
+  fcr_breakdown?: { label: string; count: number }[];
   parameter_discrepancies: { label: string; count: number }[];
   score_pairs?: ScorePair[];
   recent: RunSummary[];
+  agent_coverage?: { listed: number; missing: { id: string; name: string }[] } | null;
 };
 
 export type BatchItem = {

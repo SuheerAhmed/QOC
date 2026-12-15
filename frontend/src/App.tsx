@@ -4,7 +4,27 @@ import CallReport from "./CallReport";
 import ConfirmDialog from "./ConfirmDialog";
 import Dashboard from "./Dashboard";
 import IconButton, { TrashIcon } from "./IconButton";
+import Directory from "./Directory";
 import Layout, { type Tab } from "./Layout";
+import { appPathname, withBase, apiFetch } from "./publicPath";
+
+function pageFromPath(path: string): { tab: Tab; runId: string | null } {
+  const parts = appPathname(path).split("/").filter(Boolean);
+  if (parts[0] === "evaluate") return { tab: "analyze", runId: parts[1] ? decodeURIComponent(parts[1]) : null };
+  if (parts[0] === "settings") return { tab: "settings", runId: null };
+  if (parts[0] === "directory") return { tab: "directory", runId: null };
+  return { tab: "dashboard", runId: null };
+}
+
+function pathForPage(tab: Tab, runId: string | null): string {
+  if (tab === "settings") return withBase("/settings");
+  if (tab === "directory") return withBase("/directory");
+  if (tab === "analyze") return withBase(runId ? `/evaluate/${encodeURIComponent(runId)}` : "/evaluate");
+  return withBase("/dashboard");
+}
+
+const openedPage = pageFromPath(window.location.pathname);
+import Login from "./Login";
 import Settings, { LOCKED_LLM_ID, LOCKED_STT_ID } from "./Settings";
 import {
   validateBatchDefaults,
@@ -23,7 +43,7 @@ const STAGES: Record<string, string> = {
   queued: "Queued",
   stt: "Speech to text",
   llm: "Dialogue correction",
-  reevaluation: "QACE parameter scoring",
+  reevaluation: "Quality scoring",
   done: "Done",
   error: "Failed",
   cancelled: "Cancelled",
@@ -43,32 +63,6 @@ const LS_FORCE = "qace.forceStt.v2";
 const SESSIONS_DEFAULT_PAGE_SIZE = 8;
 const SESSIONS_MIN_PAGE_SIZE = 1;
 const SESSIONS_MAX_PAGE_SIZE = 500;
-
-function emptyScores(tmpl: CriteriaTemplate | undefined): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!tmpl) return out;
-  for (const p of tmpl.parameters) out[p.id] = "";
-  return out;
-}
-
-function fullCreditScores(tmpl: CriteriaTemplate | undefined): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!tmpl) return out;
-  for (const p of tmpl.parameters) {
-    out[p.id] = p.allow_na ? "" : String(p.max_points);
-  }
-  return out;
-}
-
-/** Accept only empty or a number in [0, max]. Reject over-max keystrokes. */
-function acceptScore(raw: string, max: number): string | null {
-  if (raw === "") return "";
-  if (!/^\d*\.?\d*$/.test(raw)) return null;
-  if (raw === "." || raw.endsWith(".")) return raw;
-  const n = Number(raw);
-  if (Number.isNaN(n) || n < 0 || n > max) return null;
-  return raw;
-}
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -90,10 +84,87 @@ function useMobileLayout(maxWidth = 860) {
   return mobile;
 }
 
+function AgentMenu({
+  value,
+  options,
+  onChange,
+}: {
+  value: string;
+  options: { id: string; name: string }[];
+  onChange: (id: string, name: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const current = options.find((agent) => agent.id === value)?.name || "Select an agent";
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointer = (event: globalThis.MouseEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onPointer);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  return (
+    <div className={`filter-menu field-menu${open ? " open" : ""}${value ? " active" : ""}`} ref={rootRef}>
+      <button
+        type="button"
+        className="filter-menu-btn"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label="Agent"
+        onClick={() => setOpen((currentOpen) => !currentOpen)}
+      >
+        <span>{current}</span>
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden>
+          <path
+            d={open ? "M4 10l4-4 4 4" : "M4 6l4 4 4-4"}
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      </button>
+      {open ? (
+        <ul className="filter-menu-list" role="listbox" aria-label="Agent">
+          {options.map((agent) => (
+            <li key={agent.id}>
+              <button
+                type="button"
+                role="option"
+                aria-selected={agent.id === value}
+                className={agent.id === value ? "active" : undefined}
+                onClick={() => {
+                  onChange(agent.id, agent.name);
+                  setOpen(false);
+                }}
+              >
+                {agent.name}
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
 export default function App() {
   const isMobile = useMobileLayout(860);
-  const [tab, setTab] = useState<Tab>("dashboard");
+  const [tab, setTab] = useState<Tab>(openedPage.tab);
   const [apiOk, setApiOk] = useState<boolean | null>(null);
+  const [accessGate, setAccessGate] = useState<"loading" | "open" | "signin">("loading");
+  const [accessRole, setAccessRole] = useState<string | null>(null);
+  const [accessName, setAccessName] = useState<string | null>(null);
   const [sttOptions, setSttOptions] = useState<Option[]>([]);
   const [llmOptions, setLlmOptions] = useState<Option[]>([]);
   const [templates, setTemplates] = useState<CriteriaTemplate[]>([]);
@@ -109,22 +180,16 @@ export default function App() {
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [batchFiles, setBatchFiles] = useState<File[]>([]);
-  const [manifestText, setManifestText] = useState("");
-  const [manifestName, setManifestName] = useState<string | null>(null);
-  const [manifestErrors, setManifestErrors] = useState<string[]>([]);
+  const [manifestText] = useState("");
   const [batch, setBatch] = useState<Batch | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const batchInputRef = useRef<HTMLInputElement>(null);
-  const manifestInputRef = useRef<HTMLInputElement>(null);
   const accordionRef = useRef<HTMLDivElement>(null);
-  const [callId, setCallId] = useState("");
   const [officerId, setOfficerId] = useState("");
   const [officerName, setOfficerName] = useState("");
+  const [roster, setRoster] = useState<{ id: string; name: string }[]>([]);
   const [callCategory, setCallCategory] = useState("inbound");
-  const [qaccOverall, setQaccOverall] = useState("");
-  const [paramScores, setParamScores] = useState<Record<string, string>>({});
-  const [scoreHint, setScoreHint] = useState<string | null>(null);
   const [forceStt, setForceStt] = useState(
     () => localStorage.getItem(LS_FORCE) === "true"
   );
@@ -140,16 +205,12 @@ export default function App() {
   const [sessionsPageSizeDraft, setSessionsPageSizeDraft] = useState(
     String(SESSIONS_DEFAULT_PAGE_SIZE)
   );
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(openedPage.runId);
+  const historyReady = useRef(false);
   const [selectedRun, setSelectedRun] = useState<Job | null>(null);
   const [runsError, setRunsError] = useState<string | null>(null);
   const [dash, setDash] = useState<Dash | null>(null);
   const [dashError, setDashError] = useState<string | null>(null);
-
-  const activeTemplate = useMemo(
-    () => templates.find((t) => t.category === callCategory),
-    [templates, callCategory]
-  );
 
   useEffect(() => {
     localStorage.setItem(LS_STT, stt);
@@ -161,9 +222,18 @@ export default function App() {
     localStorage.setItem(LS_FORCE, forceStt ? "true" : "false");
   }, [forceStt]);
 
+  const noteSignedOut = (res: Response) => {
+    if (res.status !== 401) return false;
+    setAccessRole(null);
+    setAccessName(null);
+    setAccessGate("signin");
+    return true;
+  };
+
   const refreshRuns = useCallback(async () => {
     try {
-      const res = await fetch("/api/runs");
+      const res = await apiFetch("/api/runs");
+      if (noteSignedOut(res)) return;
       if (!res.ok) throw new Error("Failed to load runs");
       const data = await res.json();
       setRuns(data.runs || []);
@@ -175,7 +245,8 @@ export default function App() {
 
   const refreshQueue = useCallback(async () => {
     try {
-      const res = await fetch("/api/queue");
+      const res = await apiFetch("/api/queue");
+      if (noteSignedOut(res)) return null;
       if (!res.ok) throw new Error("Failed to load queue");
       const data = await res.json();
       const items: RunSummary[] = data.items || [];
@@ -188,7 +259,8 @@ export default function App() {
 
   const refreshDash = useCallback(async () => {
     try {
-      const res = await fetch("/api/dashboard");
+      const res = await apiFetch("/api/dashboard");
+      if (noteSignedOut(res)) return;
       if (!res.ok) throw new Error("Failed");
       setDash(await res.json());
       setDashError(null);
@@ -200,7 +272,8 @@ export default function App() {
   const refreshOptions = useCallback(async (opts?: { initDefaults?: boolean }) => {
     const initDefaults = !!opts?.initDefaults;
     try {
-      const r = await fetch("/api/options");
+      const r = await apiFetch("/api/options");
+      if (noteSignedOut(r)) return;
       const data = await r.json();
       setSttOptions(data.stt || []);
       setLlmOptions(data.llm || []);
@@ -212,10 +285,6 @@ export default function App() {
       setLlm(LOCKED_LLM_ID);
       const cat = data.defaults?.call_category || "inbound";
       setCallCategory(cat);
-      const tmpl = (data.criteria_templates || []).find(
-        (t: CriteriaTemplate) => t.category === cat
-      );
-      setParamScores(emptyScores(tmpl));
     } catch {
       setApiOk(false);
       if (initDefaults) {
@@ -225,7 +294,8 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    fetch("/api/health")
+    if (accessGate !== "open") return;
+    apiFetch("/api/health")
       .then((r) => setApiOk(r.ok))
       .catch(() => setApiOk(false));
     refreshOptions({ initDefaults: true });
@@ -249,17 +319,15 @@ export default function App() {
         }
       }
     });
-  }, [refreshRuns, refreshDash, refreshQueue, refreshOptions]);
+  }, [accessGate, refreshRuns, refreshDash, refreshQueue, refreshOptions]);
 
   useEffect(() => {
-    setParamScores((prev) => {
-      const next = emptyScores(activeTemplate);
-      for (const id of Object.keys(next)) {
-        if (prev[id] != null && prev[id] !== "") next[id] = prev[id];
-      }
-      return next;
-    });
-  }, [activeTemplate]);
+    if (accessGate !== "open") return;
+    apiFetch("/api/agents")
+      .then((res) => (res.ok ? res.json() : { agents: [] }))
+      .then((data) => setRoster(Array.isArray(data.agents) ? data.agents : []))
+      .catch(() => setRoster([]));
+  }, [accessGate]);
 
   // Keep latest job/batch ids in refs so the poll interval never hammers a
   // deleted id from a stale closure (multi-tab delete).
@@ -323,7 +391,7 @@ export default function App() {
           liveBatch?.id &&
           !["done", "done_with_errors", "error"].includes(liveBatch.status)
         ) {
-          const bRes = await fetch(`/api/batches/${liveBatch.id}`);
+          const bRes = await apiFetch(`/api/batches/${liveBatch.id}`);
           if (stopped) return;
           if (bRes.ok) {
             const nextBatch: Batch = await bRes.json();
@@ -358,7 +426,7 @@ export default function App() {
 
         if (liveJobActive && liveJob?.id && items && !items.some((i) => i.id === liveJob.id)) {
           // Local job left the queue — finished elsewhere, or deleted in another tab.
-          const res = await fetch(`/api/jobs/${liveJob.id}`);
+          const res = await apiFetch(`/api/jobs/${liveJob.id}`);
           if (stopped) return;
           if (res.status === 404) {
             deadJobIdsRef.current.add(liveJob.id);
@@ -397,7 +465,7 @@ export default function App() {
           return;
         }
 
-        const res = await fetch(`/api/jobs/${watchId}`);
+        const res = await apiFetch(`/api/jobs/${watchId}`);
         if (stopped) return;
         if (res.status === 404) {
           deadJobIdsRef.current.add(watchId);
@@ -449,6 +517,42 @@ export default function App() {
   ]);
 
   useEffect(() => {
+    const onPop = () => {
+      const page = pageFromPath(window.location.pathname);
+      setTab(page.tab);
+      setSelectedRunId(page.runId);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  useEffect(() => {
+    const path = pathForPage(tab, tab === "analyze" ? selectedRunId : null);
+    if (window.location.pathname === path) {
+      historyReady.current = true;
+      return;
+    }
+    if (!historyReady.current) {
+      window.history.replaceState(null, "", path);
+      historyReady.current = true;
+      return;
+    }
+    window.history.pushState(null, "", path);
+  }, [tab, selectedRunId]);
+
+  useEffect(() => {
+    if (
+      accessGate === "open" &&
+      accessRole &&
+      accessRole !== "admin" &&
+      (tab === "settings" || tab === "directory")
+    ) {
+      setTab("dashboard");
+    }
+  }, [accessGate, accessRole, tab]);
+
+  useEffect(() => {
+    if (accessGate !== "open") return;
     if (!selectedRunId) {
       setSelectedRun(null);
       return;
@@ -457,7 +561,7 @@ export default function App() {
     let cancelled = false;
     (async () => {
       try {
-        const res = await fetch(`/api/runs/${selectedRunId}`);
+        const res = await apiFetch(`/api/runs/${selectedRunId}`);
         if (!res.ok) throw new Error("Run not found");
         const data: Job = await res.json();
         if (!cancelled) setSelectedRun(data);
@@ -468,7 +572,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [selectedRunId, selectedRun?.id, selectedRun?.result]);
+  }, [accessGate, selectedRunId, selectedRun?.id, selectedRun?.result]);
 
   const batchGate = useMemo(() => {
     if (intakeMode !== "batch") return { ok: true, errors: [] as string[] };
@@ -478,31 +582,18 @@ export default function App() {
     if (manifestText.trim()) {
       return validateBatchManifest(manifestText, batchFiles, templates);
     }
-    return validateBatchDefaults(
-      officerId,
-      officerName,
-      callCategory,
-      qaccOverall,
-      paramScores,
-      templates
-    );
-  }, [
-    intakeMode,
-    batchFiles,
-    manifestText,
-    officerId,
-    officerName,
-    callCategory,
-    qaccOverall,
-    paramScores,
-    templates,
-  ]);
+    return validateBatchDefaults(callCategory, templates);
+  }, [intakeMode, batchFiles, manifestText, callCategory, templates]);
+
+  const agentReady =
+    Boolean((officerName || officerId).trim()) ||
+    (intakeMode === "batch" && Boolean(manifestText.trim()));
 
   const canRun = useMemo(() => {
-    if (!stt || !llm) return false;
+    if (!stt || !llm || !agentReady) return false;
     if (intakeMode === "batch") return batchGate.ok;
     return !!file;
-  }, [intakeMode, file, batchGate.ok, stt, llm]);
+  }, [intakeMode, file, batchGate.ok, stt, llm, agentReady]);
 
   const queueBusy = queueItems.length > 0 || busy;
 
@@ -513,8 +604,7 @@ export default function App() {
     }
     setFile(f);
     setDetailsOpen(true);
-    if (!callId.trim()) setCallId(f.name.replace(/\.[^.]+$/, ""));
-  }, [callId]);
+  }, []);
 
   const pickBatchFiles = useCallback((list: FileList | File[] | null | undefined) => {
     if (!list) {
@@ -526,135 +616,7 @@ export default function App() {
     if (next.length) setDetailsOpen(true);
   }, []);
 
-  const pickManifest = useCallback(async (f: File | null | undefined) => {
-    if (!f) {
-      setManifestText("");
-      setManifestName(null);
-      setManifestErrors([]);
-      return;
-    }
-    const lower = f.name.toLowerCase();
-    if (!lower.endsWith(".csv") && !lower.endsWith(".json")) {
-      setManifestText("");
-      setManifestName(null);
-      setManifestErrors(["Manifest must be a .csv or .json file."]);
-      if (manifestInputRef.current) manifestInputRef.current.value = "";
-      return;
-    }
-    const text = await f.text();
-    setManifestText(text);
-    setManifestName(f.name);
-  }, []);
 
-  useEffect(() => {
-    if (intakeMode !== "batch") {
-      setManifestErrors([]);
-      return;
-    }
-    if (manifestText.trim()) {
-      setManifestErrors(batchGate.errors);
-    } else {
-      setManifestErrors([]);
-    }
-  }, [intakeMode, manifestText, batchGate.errors]);
-
-  const downloadManifestTemplate = useCallback(
-    (format: "csv" | "json") => {
-      const params = activeTemplate?.parameters || [];
-      const paramIds = params.map((p) => p.id);
-      const sampleScores = Object.fromEntries(
-        params.map((p) => [p.id, p.allow_na ? "" : p.max_points])
-      );
-      const category = activeTemplate?.category || callCategory || "inbound";
-
-      let body: string;
-      let filename: string;
-      let mime: string;
-
-      if (format === "csv") {
-        const headers = [
-          "filename",
-          "call_id",
-          "officer_id",
-          "officer_name",
-          "call_category",
-          "qacc_overall",
-          ...paramIds,
-        ];
-        const row1 = [
-          "call-sample-01.mp3",
-          "C-1001",
-          "OF-22",
-          "Ayesha Khan",
-          category,
-          "82",
-          ...paramIds.map((id) =>
-            sampleScores[id] === "" ? "" : String(sampleScores[id])
-          ),
-        ];
-        const row2 = [
-          "call-sample-02.mp3",
-          "C-1002",
-          "OF-22",
-          "Ayesha Khan",
-          category,
-          "76",
-          ...paramIds.map((id) => {
-            const v = sampleScores[id];
-            if (v === "") return "";
-            const n = Number(v);
-            return String(Number.isFinite(n) ? Math.max(0, n - 1) : v);
-          }),
-        ];
-        const esc = (c: string) =>
-          /[",\n]/.test(c) ? `"${c.replace(/"/g, '""')}"` : c;
-        body = [headers, row1, row2].map((r) => r.map(esc).join(",")).join("\n") + "\n";
-        filename = `qacc-manifest-template-${category}.csv`;
-        mime = "text/csv;charset=utf-8";
-      } else {
-        const sample = [
-          {
-            filename: "call-sample-01.mp3",
-            call_id: "C-1001",
-            officer_id: "OF-22",
-            officer_name: "Ayesha Khan",
-            call_category: category,
-            qacc_overall: 82,
-            qacc_scores: Object.fromEntries(
-              params
-                .filter((p) => !p.allow_na)
-                .map((p) => [p.id, p.max_points])
-            ),
-          },
-          {
-            filename: "call-sample-02.mp3",
-            call_id: "C-1002",
-            officer_id: "OF-22",
-            officer_name: "Ayesha Khan",
-            call_category: category,
-            qacc_overall: 76,
-            qacc_scores: Object.fromEntries(
-              params
-                .filter((p) => !p.allow_na)
-                .map((p) => [p.id, Math.max(0, p.max_points - 1)])
-            ),
-          },
-        ];
-        body = JSON.stringify(sample, null, 2) + "\n";
-        filename = `qacc-manifest-template-${category}.json`;
-        mime = "application/json;charset=utf-8";
-      }
-
-      const blob = new Blob([body], { type: mime });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = filename;
-      a.click();
-      URL.revokeObjectURL(url);
-    },
-    [activeTemplate, callCategory]
-  );
 
   const afterDeletes = useCallback(
     async (ids: string[], opts?: { fromQueue?: boolean }) => {
@@ -724,7 +686,7 @@ export default function App() {
     try {
       if (deleteConfirm.mode === "one") {
         const { id, fromQueue } = deleteConfirm;
-        const res = await fetch(`/api/runs/${id}`, { method: "DELETE" });
+        const res = await apiFetch(`/api/runs/${id}`, { method: "DELETE" });
         if (!res.ok) {
           const data = await res.json().catch(() => ({}));
           throw new Error(data.detail || "Delete failed");
@@ -733,7 +695,7 @@ export default function App() {
       } else {
         const { ids, fromQueue } = deleteConfirm;
         setBulkBusy(true);
-        const res = await fetch("/api/runs/delete", {
+        const res = await apiFetch("/api/runs/delete", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ ids }),
@@ -842,35 +804,19 @@ export default function App() {
     setSessionsPageDraft(String(sessionsSafePage));
   }, [sessionsSafePage]);
 
-  function buildQaccScores(): Record<string, number | { outcome: string; score: null }> {
-    const out: Record<string, number | { outcome: string; score: null }> = {};
-    for (const p of activeTemplate?.parameters || []) {
-      const t = (paramScores[p.id] || "").trim();
-      if (t === "") {
-        if (p.allow_na) out[p.id] = { outcome: "not_applicable", score: null };
-        continue;
-      }
-      const n = Number(t);
-      if (!Number.isNaN(n)) out[p.id] = n;
-    }
-    return out;
-  }
-
   async function onAnalyze() {
     if (!canRun) return;
     if (intakeMode === "batch" && !batchGate.ok) {
       setError(batchGate.errors[0] || "Batch intake incomplete");
       return;
     }
-    if (intakeMode === "single") {
-      if (!officerId.trim()) {
-        setError("Officer ID is required");
-        return;
-      }
-      if (!officerName.trim()) {
-        setError("Officer name is required");
-        return;
-      }
+    if (!(officerName || officerId).trim() && !(intakeMode === "batch" && manifestText.trim())) {
+      setError("Enter the agent name");
+      return;
+    }
+    if (intakeMode === "single" && !callCategory) {
+      setError("Call category is required");
+      return;
     }
     setError(null);
     setBusy(true);
@@ -891,11 +837,9 @@ export default function App() {
         body.append("officer_id", officerId.trim());
         body.append("officer_name", officerName.trim());
         body.append("call_category", callCategory);
-        if (qaccOverall.trim() !== "") body.append("qacc_overall", qaccOverall.trim());
-        body.append("qacc_scores", JSON.stringify(buildQaccScores()));
         body.append("force_stt", forceStt ? "true" : "false");
         body.append("require_complete_intake", "true");
-        const res = await fetch("/api/analyze-batch", { method: "POST", body });
+        const res = await apiFetch("/api/analyze-batch", { method: "POST", body });
         const data = await res.json();
         if (!res.ok) {
           const detail = data.detail;
@@ -926,14 +870,12 @@ export default function App() {
       body.append("file", file);
       body.append("stt_engine", stt);
       body.append("llm_model", llm);
-      body.append("call_id", callId.trim() || file.name.replace(/\.[^.]+$/, ""));
-      body.append("officer_id", officerId.trim() || "unknown");
-      body.append("officer_name", officerName.trim());
+      body.append("call_id", file.name.replace(/\.[^.]+$/, ""));
+      body.append("officer_id", officerId.trim() || officerName.trim());
+      body.append("officer_name", officerName.trim() || officerId.trim());
       body.append("call_category", callCategory);
-      if (qaccOverall.trim() !== "") body.append("qacc_overall", qaccOverall.trim());
-      body.append("qacc_scores", JSON.stringify(buildQaccScores()));
       body.append("force_stt", forceStt ? "true" : "false");
-      const res = await fetch("/api/analyze", { method: "POST", body });
+      const res = await apiFetch("/api/analyze", { method: "POST", body });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Upload failed");
       setJob({
@@ -979,8 +921,45 @@ export default function App() {
     setSelectedSessionIds([]);
   }, [sessionsTab]);
 
+  useEffect(() => {
+    apiFetch("/api/access")
+      .then((res) => {
+        if (!res.ok) throw new Error(String(res.status));
+        return res.json();
+      })
+      .then((data) => {
+        if (data.signed_in) {
+          setAccessRole(data.role || "reviewer");
+          setAccessName(data.name || null);
+          setAccessGate("open");
+        } else {
+          setAccessRole(null);
+          setAccessName(null);
+          setAccessGate("signin");
+        }
+      })
+      .catch(() => setAccessGate("signin"));
+  }, []);
+
   const intakeExpanded = !isMobile || intakeOpen;
 
+  if (accessGate === "loading") {
+    return null;
+  }
+  if (accessGate === "signin") {
+    return (
+      <Login
+        onDone={(role, name) => {
+          setAccessRole(role);
+          setAccessName(name);
+          setAccessGate("open");
+        }}
+      />
+    );
+  }
+
+  const canUpload = accessRole === "admin" || accessRole === "qa" || accessRole === "reviewer";
+  const canDelete = accessRole === "admin";
   const reportNode = viewing?.result ? (
     <div key={viewing.id} className="report-enter">
       <CallReport
@@ -989,12 +968,11 @@ export default function App() {
         llmOptions={llmOptions}
         displayName={displayName}
         jobId={viewing.id}
-        onReviewed={(data) => {
-          const j = data as Job;
-          setSelectedRun(j);
-          setJob(j);
-          refreshRuns();
-          refreshDash();
+        notes={viewing.notes || ""}
+        onNotes={(notes) => {
+          const next = { ...viewing, notes };
+          setSelectedRun(next);
+          setJob(next);
         }}
       />
     </div>
@@ -1005,7 +983,20 @@ export default function App() {
     <Layout
       tab={tab}
       apiOk={apiOk}
+      role={accessRole}
+      signedInName={accessName}
+      onSignOut={
+        accessRole
+          ? async () => {
+              await apiFetch("/api/access/logout", { method: "POST" });
+              setAccessRole(null);
+              setAccessName(null);
+              setAccessGate("signin");
+            }
+          : undefined
+      }
       onTab={(next) => {
+        if (accessRole !== "admin" && (next === "settings" || next === "directory")) return;
         setTab(next);
         if (next === "dashboard") refreshDash();
       }}
@@ -1021,8 +1012,11 @@ export default function App() {
             setTab("analyze");
           }}
           onDeleteRun={deleteRun}
-          onEvaluate={() => setTab("analyze")}
+          onEvaluate={canUpload ? () => setTab("analyze") : undefined}
+          canDelete={canDelete}
         />
+      ) : tab === "directory" ? (
+        <Directory />
       ) : tab === "settings" ? (
         <Settings
           sttOptions={sttOptions}
@@ -1041,7 +1035,10 @@ export default function App() {
           onCriteriaChanged={() => refreshOptions()}
         />
       ) : (
-        <div className="analyze-layout">
+        <div
+          className={`analyze-layout${canUpload ? "" : " analyze-solo"}`}
+        >
+          {canUpload ? (
           <aside className={`side-panel card${intakeExpanded ? " intake-expanded" : " intake-collapsed"}`}>
             {isMobile ? (
               <button
@@ -1052,7 +1049,7 @@ export default function App() {
               >
                 <div className="card-head intake-toggle-head">
                   <div className="intake-toggle-titles">
-                    <h2>Intake</h2>
+                    <h2>Upload</h2>
                   </div>
                   <span className="intake-toggle-action">
                     {intakeOpen ? "Hide" : "New"}
@@ -1061,7 +1058,7 @@ export default function App() {
               </button>
             ) : (
               <div className="card-head">
-                <h2>Intake</h2>
+                <h2>Upload</h2>
               </div>
             )}
 
@@ -1226,73 +1223,34 @@ export default function App() {
                     ))}
                   </ul>
                 ) : null}
-                <div className="manifest-block">
-                  <div className="manifest-row">
-                    <button
-                      type="button"
-                      className="linkish"
-                      onClick={() => manifestInputRef.current?.click()}
-                    >
-                      {manifestName ? `Manifest: ${manifestName}` : "Manifest (optional)"}
-                    </button>
-                    <input
-                      ref={manifestInputRef}
-                      type="file"
-                      accept=".csv,.json,text/csv,application/json"
-                      className="upload-input"
-                      onChange={(e) => pickManifest(e.target.files?.[0])}
-                    />
-                    {manifestName ? (
-                      <button
-                        type="button"
-                        className="linkish clear-manifest"
-                        onClick={() => {
-                          setManifestText("");
-                          setManifestName(null);
-                          setManifestErrors([]);
-                          if (manifestInputRef.current) manifestInputRef.current.value = "";
-                        }}
-                      >
-                        Clear
-                      </button>
-                    ) : null}
-                  </div>
-                  <div className="manifest-templates">
-                    <button
-                      type="button"
-                      className="linkish"
-                      onClick={() => downloadManifestTemplate("csv")}
-                    >
-                      CSV template
-                    </button>
-                    <span className="manifest-sep" aria-hidden>
-                      ·
-                    </span>
-                    <button
-                      type="button"
-                      className="linkish"
-                      onClick={() => downloadManifestTemplate("json")}
-                    >
-                      JSON template
-                    </button>
-                  </div>
-                </div>
-
-                {manifestErrors.length ? (
-                  <ul className="field-error-list" aria-live="polite">
-                    {manifestErrors.slice(0, 8).map((e) => (
-                      <li key={e}>{e}</li>
-                    ))}
-                    {manifestErrors.length > 8 ? (
-                      <li>…and {manifestErrors.length - 8} more</li>
-                    ) : null}
-                  </ul>
-                ) : null}
-                {!manifestText.trim() && batchFiles.length > 0 && !batchGate.ok ? (
-                  <p className="hint">Complete metadata below or attach a manifest.</p>
-                ) : null}
               </div>
             )}
+
+            <div className="field">
+              <span>Agent</span>
+              {roster.length ? (
+                <AgentMenu
+                  value={officerId}
+                  options={roster}
+                  onChange={(id, name) => {
+                    setOfficerId(id);
+                    setOfficerName(name);
+                  }}
+                />
+              ) : (
+                <input
+                  value={officerName}
+                  placeholder="Agent name"
+                  onChange={(e) => {
+                    setOfficerName(e.target.value);
+                    setOfficerId(e.target.value);
+                  }}
+                />
+              )}
+              {agentReady ? null : (
+                <p className="hint">Enter the agent name. A call is not evaluated without it.</p>
+              )}
+            </div>
 
             <div className={`intake-details${detailsOpen ? " open" : ""}`}>
               <button
@@ -1302,10 +1260,8 @@ export default function App() {
                 onClick={() => setDetailsOpen((v) => !v)}
               >
                 <span className="intake-details-titles">
-                  <strong>Metadata &amp; scores</strong>
-                  <em>
-                    {intakeMode === "batch" ? "Defaults · QACC · run" : "Call · QACC · run"}
-                  </em>
+                  <strong>Run</strong>
+                  <em>{intakeMode === "batch" ? "Score the batch" : "Score this call"}</em>
                 </span>
                 <span className="intake-details-arrow" aria-hidden>
                   <svg viewBox="0 0 16 16" width="14" height="14" fill="none">
@@ -1322,115 +1278,6 @@ export default function App() {
 
               <div className="intake-details-panel" aria-hidden={!detailsOpen}>
                 <div className="intake-details-body">
-                  <div className="intake-section intake-section-first">
-                    <p className="intake-section-label">
-                      {intakeMode === "batch" ? "Defaults" : "Metadata"}
-                    </p>
-                    {intakeMode === "single" ? (
-                      <label className="field">
-                        <span>Call ID</span>
-                        <input
-                          value={callId}
-                          onChange={(e) => setCallId(e.target.value)}
-                          placeholder="Optional"
-                        />
-                      </label>
-                    ) : null}
-
-                    <label className="field">
-                      <span>Officer ID</span>
-                      <input
-                        value={officerId}
-                        onChange={(e) => setOfficerId(e.target.value)}
-                        placeholder="Required"
-                      />
-                    </label>
-
-                    <label className="field">
-                      <span>Officer name</span>
-                      <input
-                        value={officerName}
-                        onChange={(e) => setOfficerName(e.target.value)}
-                        placeholder="Required"
-                      />
-                    </label>
-
-                    <label className="field">
-                      <span>Call category</span>
-                      <select
-                        value={callCategory}
-                        onChange={(e) => setCallCategory(e.target.value)}
-                      >
-                        {templates.map((t) => (
-                          <option key={t.category} value={t.category}>
-                            {t.label}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  </div>
-
-                  <div className="intake-section">
-                    <p className="intake-section-label">QACC scores</p>
-                    <label className="field">
-                      <span>Overall (0–100)</span>
-                      <input
-                        type="text"
-                        inputMode="decimal"
-                        value={qaccOverall}
-                        onChange={(e) => {
-                          const next = acceptScore(e.target.value, 100);
-                          if (next === null) {
-                            setScoreHint("Overall score must be between 0 and 100");
-                            return;
-                          }
-                          setScoreHint(null);
-                          setQaccOverall(next);
-                        }}
-                        placeholder="0–100"
-                      />
-                    </label>
-
-                    <div className="param-scores">
-                      <div className="card-head tight">
-                        <h2>Parameter scores</h2>
-                        <button
-                          type="button"
-                          className="linkish"
-                          onClick={() => {
-                            setParamScores(fullCreditScores(activeTemplate));
-                            setScoreHint(null);
-                          }}
-                        >
-                          Full credit
-                        </button>
-                      </div>
-                      {activeTemplate?.parameters.map((p) => (
-                        <label className="field compact" key={p.id}>
-                          <span>
-                            {p.name} <em>(max {p.max_points})</em>
-                          </span>
-                          <input
-                            type="text"
-                            inputMode="decimal"
-                            value={paramScores[p.id] ?? ""}
-                            onChange={(e) => {
-                              const next = acceptScore(e.target.value, p.max_points);
-                              if (next === null) {
-                                setScoreHint(`${p.name}: max is ${p.max_points}`);
-                                return;
-                              }
-                              setScoreHint(null);
-                              setParamScores((s) => ({ ...s, [p.id]: next }));
-                            }}
-                            placeholder={p.allow_na ? "blank = N/A" : `0–${p.max_points}`}
-                          />
-                        </label>
-                      ))}
-                      {scoreHint ? <p className="field-error">{scoreHint}</p> : null}
-                    </div>
-                  </div>
-
                   <button className="run" type="button" disabled={!canRun} onClick={onAnalyze}>
                     {queueBusy
                       ? intakeMode === "batch"
@@ -1438,7 +1285,7 @@ export default function App() {
                         : "Add to queue"
                       : intakeMode === "batch"
                         ? `Run batch (${batchFiles.length || 0})`
-                        : "Run secondary evaluation"}
+                        : "Evaluate call"}
                   </button>
 
                   {queueBusy ||
@@ -1530,7 +1377,7 @@ export default function App() {
                       pageIds.length > 0 &&
                       pageIds.every((id) => selectedSessionIds.includes(id));
                     const someSelected = selectedSessionIds.length > 0;
-                    return listLen > 0 ? (
+                    return listLen > 0 && canDelete ? (
                       <div className="sessions-bulk-bar">
                         <label className="sessions-select-all">
                           <input
@@ -1591,6 +1438,7 @@ export default function App() {
                                   className={open ? "run-list-item open" : "run-list-item"}
                                 >
                                   <div className={open ? "run-item active" : "run-item"}>
+                                    {canDelete ? (
                                     <label className="run-select">
                                       <input
                                         type="checkbox"
@@ -1598,9 +1446,10 @@ export default function App() {
                                         disabled={bulkBusy}
                                         onChange={() => toggleSessionSelect(r.id)}
                                         onClick={(e) => e.stopPropagation()}
-                                        aria-label={`Select ${r.call_id || r.source_name}`}
+                                        aria-label={`Select ${r.source_name || r.call_id}`}
                                       />
                                     </label>
+                                    ) : null}
                                     <button
                                       type="button"
                                       className="run-item-main"
@@ -1613,7 +1462,7 @@ export default function App() {
                                       }}
                                     >
                                       <span className="run-name">
-                                        {r.call_id || r.source_name}
+                                        {(r.source_name || r.call_id || "").replace(/\.(mp3|wav|m4a)$/i, "")}
                                       </span>
                                       {r.batch_label ||
                                       (r.batch_id && r.batch_index && r.batch_total) ? (
@@ -1626,7 +1475,7 @@ export default function App() {
                                         {r.classification_label || r.classification || "—"}
                                       </span>
                                       <span className="run-meta run-meta-scores">
-                                        QACC {r.qacc_overall ?? "—"} → AI {r.ai_overall ?? "—"}
+                                        AI {r.ai_overall ?? "—"}
                                       </span>
                                       {r.processing_label ? (
                                         <span
@@ -1637,6 +1486,7 @@ export default function App() {
                                         </span>
                                       ) : null}
                                     </button>
+                                    {canDelete ? (
                                     <IconButton
                                       label={`Delete ${r.source_name}`}
                                       tone="danger"
@@ -1645,6 +1495,7 @@ export default function App() {
                                     >
                                       <TrashIcon />
                                     </IconButton>
+                                    ) : null}
                                   </div>
                                   {ready ? (
                                     <div className="run-accordion" ref={accordionRef}>
@@ -1759,6 +1610,7 @@ export default function App() {
                             return (
                               <li key={r.id} className="run-list-item">
                                 <div className={active ? "run-item active" : "run-item"}>
+                                  {canDelete ? (
                                   <label className="run-select">
                                     <input
                                       type="checkbox"
@@ -1766,9 +1618,10 @@ export default function App() {
                                       disabled={bulkBusy}
                                       onChange={() => toggleSessionSelect(r.id)}
                                       onClick={(e) => e.stopPropagation()}
-                                      aria-label={`Select ${r.call_id || r.source_name}`}
+                                      aria-label={`Select ${r.source_name || r.call_id}`}
                                     />
                                   </label>
+                                  ) : null}
                                   <button
                                     type="button"
                                     className="run-item-main"
@@ -1788,7 +1641,7 @@ export default function App() {
                                     }}
                                   >
                                     <span className="run-name">
-                                      {r.call_id || r.source_name}
+                                      {(r.source_name || r.call_id || "").replace(/\.(mp3|wav|m4a)$/i, "")}
                                     </span>
                                     {r.batch_label ||
                                     (r.batch_id && r.batch_index && r.batch_total) ? (
@@ -1799,9 +1652,10 @@ export default function App() {
                                     ) : null}
                                     <span className="run-meta">{stageText}</span>
                                     <span className="run-meta run-meta-scores">
-                                      QACC {r.qacc_overall ?? "—"} → AI {r.ai_overall ?? "—"}
+                                      AI {r.ai_overall ?? "—"}
                                     </span>
                                   </button>
+                                  {canDelete ? (
                                   <IconButton
                                     label={`Remove ${r.source_name} from queue`}
                                     tone="danger"
@@ -1812,6 +1666,7 @@ export default function App() {
                                   >
                                     <TrashIcon />
                                   </IconButton>
+                                  ) : null}
                                 </div>
                               </li>
                             );
@@ -1824,6 +1679,7 @@ export default function App() {
               </div>
             </div>
           </aside>
+          ) : null}
 
           {!isMobile || (batch && (batch.items?.length || batch.total)) ? (
             <div className="report-pane">
@@ -1859,7 +1715,7 @@ export default function App() {
                             }
                           }}
                         >
-                          <strong>{item.call_id || item.source_name || item.job_id}</strong>
+                          <strong>{(item.source_name || item.call_id || item.job_id || "").replace(/\.(mp3|wav|m4a)$/i, "")}</strong>
                           <span>
                             {item.status || "queued"}
                             {item.stage && item.status === "running" ? ` · ${item.stage}` : ""}
